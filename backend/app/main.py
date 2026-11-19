@@ -902,6 +902,58 @@ def download_conversation_audio(client_id: int, conversation_id: int, db: Sessio
     )
 
 
+@app.get("/api/tokens/test-key", dependencies=[Depends(require_admin)])
+def test_ai_api_key():
+    """Validates the currently configured OpenAI/Grok API key and returns status."""
+    if not settings.openai_api_key:
+        return {
+            "ok": False,
+            "status": "missing",
+            "provider": "OpenAI" if "openai" in settings.openai_base_url else "Grok/xAI",
+            "base_url": settings.openai_base_url,
+            "configured_model": settings.llm_model,
+            "error": "No API key configured in .env",
+            "message": "OPENAI_API_KEY is empty in server .env file.",
+        }
+
+    key = settings.openai_api_key.strip()
+    preview = f"{key[:8]}...{key[-4:]}" if len(key) > 12 else "***"
+    provider = "OpenAI" if "openai" in settings.openai_base_url else "Grok/xAI"
+
+    try:
+        from openai import OpenAI
+        import httpx
+        client = OpenAI(
+            api_key=key,
+            base_url=settings.openai_base_url,
+            http_client=httpx.Client(trust_env=False, timeout=10.0),
+        )
+        models_res = client.models.list()
+        model_count = len(list(models_res))
+        return {
+            "ok": True,
+            "status": "valid",
+            "provider": provider,
+            "base_url": settings.openai_base_url,
+            "configured_model": settings.llm_model,
+            "key_preview": preview,
+            "models_available": model_count,
+            "message": f"Successfully authenticated with {provider}! Key is active and valid.",
+        }
+    except Exception as e:
+        err_msg = str(e)
+        return {
+            "ok": False,
+            "status": "invalid",
+            "provider": provider,
+            "base_url": settings.openai_base_url,
+            "configured_model": settings.llm_model,
+            "key_preview": preview,
+            "error": err_msg,
+            "message": f"{provider} rejected the API key: {err_msg[:140]}",
+        }
+
+
 @app.get("/api/tokens/usage", dependencies=[Depends(require_admin)])
 def get_global_token_usage(db: Session = Depends(get_db)):
     """Returns aggregated token usage metrics and estimated cost across all clients and turns."""

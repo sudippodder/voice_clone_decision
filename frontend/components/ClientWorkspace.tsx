@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { SettingsPanel } from './SettingsPanel';
 import { VoiceAgent } from './VoiceAgent';
 import { ConversationHistory } from './ConversationHistory';
+import { TokenUsageDashboard } from './TokenUsageDashboard';
 import { getApiUrl, getAdminKey } from '../utils/api';
 
 export function ClientWorkspace({
@@ -11,11 +12,11 @@ export function ClientWorkspace({
   onBack,
 }: {
   clientId: number;
-  initialTab?: 'settings' | 'agent' | 'history';
+  initialTab?: 'settings' | 'agent' | 'history' | 'tokens';
   onBack: () => void;
 }) {
   const [data, setData] = useState<any>(null);
-  const [tab, setTab] = useState<'settings' | 'agent' | 'history'>(initialTab);
+  const [tab, setTab] = useState<'settings' | 'agent' | 'history' | 'tokens'>(initialTab);
   const [error, setError] = useState<string | null>(null);
 
   async function load() {
@@ -82,6 +83,12 @@ export function ClientWorkspace({
           >
             📻 Call History & Recordings
           </button>
+          <button
+            className={`btn ${tab === 'tokens' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setTab('tokens')}
+          >
+            🪙 Token & Spend Tracker
+          </button>
         </div>
       </div>
 
@@ -89,6 +96,11 @@ export function ClientWorkspace({
         <SettingsPanel data={data} onSaved={load} />
       ) : tab === 'history' ? (
         <ConversationHistory clientId={data.client.id} />
+      ) : tab === 'tokens' ? (
+        <TokenUsageDashboard
+          clientId={data.client.id}
+          executiveName={data.client.executive_name}
+        />
       ) : (
         <VoiceAgent data={data} />
       )}
