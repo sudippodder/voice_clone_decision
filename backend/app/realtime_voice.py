@@ -229,7 +229,18 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
     try:
         response_stream = await llm.chat.completions.create(**call_kwargs)
     except Exception as e:
-        if "connect" in str(e).lower():
+        err_str = str(e).lower()
+        if "401" in err_str or "api_key" in err_str or "incorrect api key" in err_str or "invalid-argument" in err_str:
+            clean_err = f"System Error: The configured AI API key is invalid or unauthorized ({settings.openai_base_url}). Please verify your API key in .env."
+            print(f"[LLM Auth Error] {clean_err}")
+            yield clean_err
+            return
+        elif "429" in err_str or "insufficient_quota" in err_str or "quota" in err_str:
+            clean_err = "System Error: AI account quota or credit limit exhausted. Please check your billing dashboard."
+            print(f"[LLM Quota Error] {clean_err}")
+            yield clean_err
+            return
+        elif "connect" in err_str:
             # Fallback in case of dead environment proxy
             try:
                 direct_llm = AsyncOpenAI(
@@ -238,21 +249,30 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
                     http_client=httpx.AsyncClient(trust_env=False, timeout=60.0)
                 )
                 response_stream = await direct_llm.chat.completions.create(**call_kwargs)
-            except Exception:
-                raise e
+            except Exception as direct_err:
+                clean_err = f"System Error: Could not connect to AI service at {settings.openai_base_url}."
+                print(f"[LLM Connection Error] {direct_err}")
+                yield clean_err
+                return
         else:
-            fallback_kwargs: dict[str, Any] = {
-                "model": settings.llm_model,
-                "messages": messages,
-                "stream": True,
-            }
-            if "stream_options" not in str(e).lower():
-                fallback_kwargs["stream_options"] = {"include_usage": True}
-            if "max_tokens" in str(e).lower():
-                fallback_kwargs["max_completion_tokens"] = effective_max_tokens
-            else:
-                fallback_kwargs["max_tokens"] = effective_max_tokens
-            response_stream = await llm.chat.completions.create(**fallback_kwargs)
+            try:
+                fallback_kwargs: dict[str, Any] = {
+                    "model": settings.llm_model,
+                    "messages": messages,
+                    "stream": True,
+                }
+                if "stream_options" not in err_str:
+                    fallback_kwargs["stream_options"] = {"include_usage": True}
+                if "max_tokens" in err_str:
+                    fallback_kwargs["max_completion_tokens"] = effective_max_tokens
+                else:
+                    fallback_kwargs["max_tokens"] = effective_max_tokens
+                response_stream = await llm.chat.completions.create(**fallback_kwargs)
+            except Exception as fb_err:
+                clean_err = f"System Error: AI model request failed ({settings.llm_model}): {fb_err}"
+                print(f"[LLM Model Error] {clean_err}")
+                yield clean_err
+                return
 
     # Accumulate tokens and yield completed sentences/clauses as soon as ready
     buffer = ""
@@ -537,7 +557,20 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                             await clause_queue.put(clause)
                 except Exception as gen_err:
                     clean_err = str(gen_err).encode("ascii", "replace").decode("ascii")
-                    print(f"Error streaming decision clauses: {clean_err}")
+                    print(f"[Decision Engine Error] Error streaming decision clauses: {clean_err}")
+                    if "401" in clean_err or "api_key" in clean_err.lower() or "incorrect api key" in clean_err.lower() or "invalid" in clean_err.lower():
+                        err_msg = f"System Error: The configured AI API key is invalid or unauthorized ({settings.openai_base_url}). Please verify your API key in .env."
+                    elif "429" in clean_err or "quota" in clean_err.lower():
+                        err_msg = "System Error: AI account quota or credit limit exhausted. Please check your billing dashboard."
+                    else:
+                        err_msg = f"System Error: AI model stream failed: {clean_err[:120]}"
+                    accumulated_clauses.append(err_msg)
+                    await websocket.send_json({
+                        "type": "agent_text_chunk",
+                        "text": err_msg,
+                        "conversation_id": current_conversation_id,
+                    })
+                    await clause_queue.put(err_msg)
                 finally:
                     await clause_queue.put(None)
 

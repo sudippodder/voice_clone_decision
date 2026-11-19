@@ -469,16 +469,25 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
             except Exception:
                 raise e
         else:
-            fallback_kwargs: dict[str, Any] = {
-                "model": settings.llm_model,
-                "messages": messages,
-            }
-            if "max_tokens" in str(e).lower():
-                fallback_kwargs["max_completion_tokens"] = effective_max_tokens
+            err_str = str(e).lower()
+            if "401" in err_str or "api_key" in err_str or "incorrect api key" in err_str or "invalid-argument" in err_str:
+                raw_text = f"System Error: The configured AI API key is invalid or unauthorized ({settings.openai_base_url}). Please verify your API key in .env."
+            elif "429" in err_str or "insufficient_quota" in err_str:
+                raw_text = "System Error: AI account quota or credit limit exhausted. Please check your billing dashboard."
             else:
-                fallback_kwargs["max_tokens"] = effective_max_tokens
-            result = llm.chat.completions.create(**fallback_kwargs)
-            raw_text = result.choices[0].message.content or ""
+                try:
+                    fallback_kwargs: dict[str, Any] = {
+                        "model": settings.llm_model,
+                        "messages": messages,
+                    }
+                    if "max_tokens" in err_str:
+                        fallback_kwargs["max_completion_tokens"] = effective_max_tokens
+                    else:
+                        fallback_kwargs["max_tokens"] = effective_max_tokens
+                    result = llm.chat.completions.create(**fallback_kwargs)
+                    raw_text = result.choices[0].message.content or ""
+                except Exception as fb_err:
+                    raw_text = f"System Error: AI model request failed: {fb_err}"
 
     if not raw_text.strip():
         # Fallback if reasoning model depleted tokens
