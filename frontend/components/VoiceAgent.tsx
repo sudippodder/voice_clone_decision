@@ -3,13 +3,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getApiUrl, getWsUrl, getAdminKey } from '../utils/api';
 
+export type TokenUsageInfo = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  model: string;
+  cost_usd: number;
+  estimated?: boolean;
+};
+
 export type DiscussionTurn = {
   id: string | number;
   userText: string;
   assistantText: string;
   timestamp: string;
   audioUrl?: string | null;
+  tokenUsage?: TokenUsageInfo | null;
 };
+
+function estimateClientCost(prompt: number, completion: number, model: string): number {
+  const m = (model || '').toLowerCase();
+  let pRate = 0.5, cRate = 1.5;
+  if (m.includes('mini')) {
+    pRate = 0.15; cRate = 0.6;
+  } else if (m.includes('gpt-4o')) {
+    pRate = 2.5; cRate = 10.0;
+  } else if (m.includes('gpt-4-turbo')) {
+    pRate = 10.0; cRate = 30.0;
+  } else if (m.includes('o1') || m.includes('o3')) {
+    pRate = 1.1; cRate = 4.4;
+  }
+  return Number(((prompt * pRate) / 1000000 + (completion * cRate) / 1000000).toFixed(6));
+}
 
 function pcmToWavBlob(pcmBytes: Uint8Array, sampleRate = 24000): Blob {
   const wavHeader = new ArrayBuffer(44);
@@ -204,6 +229,11 @@ export function VoiceAgent({ data }: { data: any }) {
   const [lastTurnDurationSec, setLastTurnDurationSec] = useState<number | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
 
+  // AI Token Usage & Cost Telemetry
+  const [lastTurnTokens, setLastTurnTokens] = useState<TokenUsageInfo | null>(null);
+  const [sessionTotalTokens, setSessionTotalTokens] = useState<number>(0);
+  const [sessionTotalCost, setSessionTotalCost] = useState<number>(0);
+
   // Discussion History & Pagination (default to newest first)
   const [discussions, setDiscussions] = useState<DiscussionTurn[]>([]);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -235,6 +265,14 @@ export function VoiceAgent({ data }: { data: any }) {
   const playedAnyPcmRef = useRef<boolean>(false);
   const recognitionRef = useRef<any>(null);
   const isAgentSpeakingRef = useRef<boolean>(false);
+  const busyRef = useRef<boolean>(false);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  const recordingRef = useRef<boolean>(false);
+  useEffect(() => {
+    recordingRef.current = recording;
+  }, [recording]);
   const transcriptRef = useRef<string>('');
   const responseRef = useRef<string>('');
 
@@ -258,27 +296,68 @@ export function VoiceAgent({ data }: { data: any }) {
           if (det.messages && Array.isArray(det.messages)) {
             const pairs: DiscussionTurn[] = [];
             const msgs = det.messages;
+            let histTotalTokens = 0;
+            let histTotalCost = 0;
+            let latestTurnUsage: TokenUsageInfo | null = null;
+
             for (let i = 0; i < msgs.length; i++) {
               if (msgs[i].role === 'user') {
                 const u = msgs[i];
                 const a = msgs[i + 1]?.role === 'assistant' ? msgs[i + 1] : null;
+                let tokenUsage: TokenUsageInfo | null = null;
+                if (a && a.total_tokens > 0) {
+                  const mName = a.model_name || data.profile?.model || 'gpt-4o';
+                  const cEst = estimateClientCost(a.prompt_tokens || 0, a.completion_tokens || 0, mName);
+                  tokenUsage = {
+                    prompt_tokens: a.prompt_tokens || 0,
+                    completion_tokens: a.completion_tokens || 0,
+                    total_tokens: a.total_tokens || 0,
+                    model: mName,
+                    cost_usd: cEst,
+                  };
+                  histTotalTokens += a.total_tokens;
+                  histTotalCost += cEst;
+                  latestTurnUsage = tokenUsage;
+                }
                 pairs.push({
                   id: u.id || `hist-${i}`,
                   userText: u.text,
                   assistantText: a ? a.text : '',
                   timestamp: u.created_at ? new Date(u.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
                   audioUrl: a?.audio_url ? `${getApiUrl()}${a.audio_url}` : null,
+                  tokenUsage,
                 });
                 if (a) i++;
               } else if (msgs[i].role === 'assistant') {
+                let tokenUsage: TokenUsageInfo | null = null;
+                if (msgs[i].total_tokens > 0) {
+                  const mName = msgs[i].model_name || data.profile?.model || 'gpt-4o';
+                  const cEst = estimateClientCost(msgs[i].prompt_tokens || 0, msgs[i].completion_tokens || 0, mName);
+                  tokenUsage = {
+                    prompt_tokens: msgs[i].prompt_tokens || 0,
+                    completion_tokens: msgs[i].completion_tokens || 0,
+                    total_tokens: msgs[i].total_tokens || 0,
+                    model: mName,
+                    cost_usd: cEst,
+                  };
+                  histTotalTokens += msgs[i].total_tokens;
+                  histTotalCost += cEst;
+                  latestTurnUsage = tokenUsage;
+                }
                 pairs.push({
                   id: msgs[i].id || `hist-${i}`,
                   userText: '',
                   assistantText: msgs[i].text,
                   timestamp: msgs[i].created_at ? new Date(msgs[i].created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
                   audioUrl: msgs[i].audio_url ? `${getApiUrl()}${msgs[i].audio_url}` : null,
+                  tokenUsage,
                 });
               }
+            }
+            if (latestTurnUsage) setLastTurnTokens(latestTurnUsage);
+            if (histTotalTokens > 0) {
+              setSessionTotalTokens(histTotalTokens);
+              setSessionTotalCost(histTotalCost);
             }
             if (pairs.length > 0) {
               setDiscussions(pairs);
@@ -460,6 +539,16 @@ export function VoiceAgent({ data }: { data: any }) {
       wsRef.current = ws;
 
       function sendPing() {
+        // Do NOT send ping probes during active recording, thinking, or audio streaming
+        // Audio stream data itself proves the connection is alive and needs maximum pipe bandwidth
+        if (busyRef.current || isAgentSpeakingRef.current || recordingRef.current) {
+          if (pingTimeoutRef.current) {
+            clearTimeout(pingTimeoutRef.current);
+            pingTimeoutRef.current = null;
+          }
+          return;
+        }
+
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           const now = Date.now();
           lastPingSentTimeRef.current = now;
@@ -469,13 +558,16 @@ export function VoiceAgent({ data }: { data: any }) {
 
           if (pingTimeoutRef.current) clearTimeout(pingTimeoutRef.current);
           pingTimeoutRef.current = setTimeout(() => {
-            setWsRtt((prev) => (prev ? Math.max(prev, 999) : 999));
-            setNetworkStatus('poor');
-            showQualityNotice(
-              'warn',
-              'High network latency or packet delay detected. Voice streaming may pause or sound distorted.'
-            );
-          }, 3500);
+            // Only trigger alert if connection is idle AND truly silent for >10 seconds
+            if (!busyRef.current && !isAgentSpeakingRef.current && !recordingRef.current) {
+              setWsRtt((prev) => (prev ? Math.max(prev, 999) : 999));
+              setNetworkStatus('poor');
+              showQualityNotice(
+                'warn',
+                'High network latency or packet delay detected. Voice streaming may pause or sound distorted.'
+              );
+            }
+          }, 10000);
         }
       }
 
@@ -491,7 +583,8 @@ export function VoiceAgent({ data }: { data: any }) {
         if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
 
         sendPing();
-        pingIntervalRef.current = setInterval(sendPing, 4000);
+        // 8-second idle heartbeat (does not run while speech turns are streaming)
+        pingIntervalRef.current = setInterval(sendPing, 8000);
 
         if (prevNetworkStatusRef.current === 'offline') {
           showQualityNotice('info', 'Real-time voice stream connected.');
@@ -502,20 +595,22 @@ export function VoiceAgent({ data }: { data: any }) {
         try {
           const msg = JSON.parse(evt.data);
 
+          // ANY message from the server (thinking, text chunk, audio chunk, pong) proves connection is healthy
+          if (pingTimeoutRef.current) {
+            clearTimeout(pingTimeoutRef.current);
+            pingTimeoutRef.current = null;
+          }
+
           if (msg.type === 'pong') {
-            if (pingTimeoutRef.current) {
-              clearTimeout(pingTimeoutRef.current);
-              pingTimeoutRef.current = null;
-            }
             const now = Date.now();
             const sentAt = msg.timestamp || lastPingSentTimeRef.current;
             const rtt = sentAt ? Math.max(1, now - sentAt) : 50;
             setWsRtt(rtt);
 
             let quality: 'strong' | 'weak' | 'poor' = 'strong';
-            if (rtt > 500) {
+            if (rtt > 600) {
               quality = 'poor';
-            } else if (rtt > 220) {
+            } else if (rtt > 250) {
               quality = 'weak';
             } else {
               quality = 'strong';
@@ -523,7 +618,7 @@ export function VoiceAgent({ data }: { data: any }) {
             setNetworkStatus(quality);
 
             const prev = prevNetworkStatusRef.current;
-            if (quality === 'poor' && prev !== 'poor') {
+            if (quality === 'poor' && prev !== 'poor' && !busyRef.current && !isAgentSpeakingRef.current) {
               showQualityNotice(
                 'warn',
                 `High network latency detected (${rtt}ms). Live voice streaming may experience audio stutter or haze.`
@@ -545,6 +640,7 @@ export function VoiceAgent({ data }: { data: any }) {
             return;
           } else if (msg.type === 'session_started') {
             setWsConnected(true);
+            setNetworkStatus('strong');
           } else if (msg.type === 'warning') {
             console.warn('[VoiceAgent] Server warning:', msg.message);
           } else if (msg.type === 'user_transcript') {
@@ -552,9 +648,11 @@ export function VoiceAgent({ data }: { data: any }) {
             transcriptRef.current = msg.text || '';
           } else if (msg.type === 'agent_thinking') {
             setBusy(true);
+            busyRef.current = true;
             setBusyStep('Executive reasoning from database records…');
           } else if (msg.type === 'agent_text_chunk') {
             setBusy(false);
+            busyRef.current = false;
             setResponse((prev) => {
               const updated = prev ? prev + ' ' + msg.text : msg.text;
               responseRef.current = updated;
@@ -562,6 +660,7 @@ export function VoiceAgent({ data }: { data: any }) {
             });
           } else if (msg.type === 'audio_chunk') {
             setBusy(false);
+            busyRef.current = false;
             if (msg.audio_base64) {
               await queueAudioChunk(
                 msg.audio_base64,
@@ -571,6 +670,7 @@ export function VoiceAgent({ data }: { data: any }) {
             }
           } else if (msg.type === 'agent_turn_finished') {
             setBusy(false);
+            busyRef.current = false;
             setBusyStep('');
             isStreamingTurnFinishedRef.current = true;
             if (msg.conversation_id) setConversationId(msg.conversation_id);
@@ -635,6 +735,13 @@ export function VoiceAgent({ data }: { data: any }) {
               }
             }
 
+            if (msg.token_usage) {
+              const tu: TokenUsageInfo = msg.token_usage;
+              setLastTurnTokens(tu);
+              setSessionTotalTokens((prev) => prev + (tu.total_tokens || 0));
+              setSessionTotalCost((prev) => prev + (tu.cost_usd || 0));
+            }
+
             // Commit completed turn to discussion history
             const finalAssistant = (msg.full_response || responseRef.current || '').trim();
             const finalUser = (transcriptRef.current || '').trim();
@@ -645,6 +752,7 @@ export function VoiceAgent({ data }: { data: any }) {
                 assistantText: finalAssistant,
                 timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 audioUrl: turnAudioUrl,
+                tokenUsage: msg.token_usage || null,
               };
               setDiscussions((prev) => {
                 if (
@@ -1026,6 +1134,11 @@ export function VoiceAgent({ data }: { data: any }) {
       ctx.resume().catch(() => {});
     }
 
+    if (pingTimeoutRef.current) {
+      clearTimeout(pingTimeoutRef.current);
+      pingTimeoutRef.current = null;
+    }
+
     if (isAgentSpeakingRef.current) {
       stopAudio();
     } else {
@@ -1153,6 +1266,11 @@ export function VoiceAgent({ data }: { data: any }) {
   // --- SUBMIT TURN (STREAMING WEBSOCKET WITH HTTP FALLBACK) ---
   async function submitTurn(blob: Blob) {
     setBusy(true);
+    busyRef.current = true;
+    if (pingTimeoutRef.current) {
+      clearTimeout(pingTimeoutRef.current);
+      pingTimeoutRef.current = null;
+    }
     setBusyStep('Connecting to real-time decision stream…');
 
     // If WebSocket is currently establishing connection, wait briefly
@@ -1330,6 +1448,11 @@ export function VoiceAgent({ data }: { data: any }) {
     }
 
     setBusy(true);
+    busyRef.current = true;
+    if (pingTimeoutRef.current) {
+      clearTimeout(pingTimeoutRef.current);
+      pingTimeoutRef.current = null;
+    }
     setBusyStep('Executive reasoning from database records…');
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -1863,6 +1986,49 @@ export function VoiceAgent({ data }: { data: any }) {
                 </div>
               </div>
 
+              {/* AI Token Usage Telemetry */}
+              <div className="pt-2 border-t border-slate-800/80">
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <span>🪙</span> AI Token Usage &amp; Cost Telemetry
+                  </label>
+                  {sessionTotalTokens > 0 && (
+                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-500/40 px-2 py-0.5 rounded">
+                      Session: {sessionTotalTokens.toLocaleString()} tokens (${sessionTotalCost.toFixed(4)})
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                  <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                    <div className="text-slate-500 text-[10px] uppercase">Active Model</div>
+                    <div className="font-semibold text-slate-200 mt-0.5 truncate" title={lastTurnTokens?.model || data.profile?.model || 'gpt-4o'}>
+                      {lastTurnTokens?.model || data.profile?.model || 'gpt-4o'}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                    <div className="text-slate-500 text-[10px] uppercase">Prompt / Input</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">
+                      {lastTurnTokens ? `${lastTurnTokens.prompt_tokens.toLocaleString()} tok` : '0 tok'}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                    <div className="text-slate-500 text-[10px] uppercase">Output / Generated</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">
+                      {lastTurnTokens ? `${lastTurnTokens.completion_tokens.toLocaleString()} tok` : '0 tok'}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                    <div className="text-slate-500 text-[10px] uppercase">Last Turn Cost</div>
+                    <div className="font-semibold text-emerald-400 mt-0.5">
+                      {lastTurnTokens ? `$${lastTurnTokens.cost_usd.toFixed(4)}` : '$0.0000'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Debug Advice Banner */}
               <div className="text-[11px] text-slate-400 leading-relaxed bg-[#131a2c] p-2.5 rounded-lg border border-slate-800">
                 <strong className="text-slate-200">Diagnostics Guide:</strong>
@@ -2018,11 +2184,22 @@ export function VoiceAgent({ data }: { data: any }) {
                   className="card p-5 border border-slate-800/80 bg-[#0e1424] space-y-3.5 shadow-md hover:border-slate-700 transition"
                 >
                   <div className="flex items-center justify-between text-xs text-slate-400 border-b border-slate-800/60 pb-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-violet-950/60 text-violet-300 border border-violet-800/40 font-bold">
                         #{globalIndex}
                       </span>
                       {turn.timestamp && <span>{turn.timestamp}</span>}
+                      {turn.tokenUsage && turn.tokenUsage.total_tokens > 0 && (
+                        <span
+                          className="font-mono text-[10px] text-slate-300 bg-slate-900/90 px-2 py-0.5 rounded border border-slate-700/70 flex items-center gap-1.5"
+                          title={`Model: ${turn.tokenUsage.model}\nPrompt: ${turn.tokenUsage.prompt_tokens} tokens\nCompletion: ${turn.tokenUsage.completion_tokens} tokens\nTotal: ${turn.tokenUsage.total_tokens} tokens\nCost: $${turn.tokenUsage.cost_usd.toFixed(5)}`}
+                        >
+                          <span className="text-amber-400">🪙</span>
+                          <span>{turn.tokenUsage.total_tokens} tok</span>
+                          <span className="text-slate-500">•</span>
+                          <span className="text-emerald-400">${turn.tokenUsage.cost_usd.toFixed(4)}</span>
+                        </span>
+                      )}
                     </div>
 
                     {turn.audioUrl && (

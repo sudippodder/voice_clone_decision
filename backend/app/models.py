@@ -119,6 +119,10 @@ class Message(Base):
     audio_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     audio_duration: Mapped[float | None] = mapped_column(Float, nullable=True)
     audio_mime: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, default=0)
+    model_name: Mapped[str | None] = mapped_column(String(100), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     conversation = relationship("Conversation", back_populates="messages")

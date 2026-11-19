@@ -16,6 +16,7 @@ from .schemas import ClientCreate, ClientUpdate, ProfileUpdate, MemoryCreate, Vo
 from .security import require_admin
 from .services import clone_voice, generate_response, synthesize_voice, transcribe_audio
 from .storage import save_audio_file, save_pcm_as_wav, update_conversation_metadata, get_concatenated_call_audio, RECORDINGS_DIR
+from .token_tracking import calculate_cost, MODEL_PRICING
 
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import Response
@@ -71,6 +72,10 @@ def startup():
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_url VARCHAR(500) DEFAULT NULL",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_duration DOUBLE PRECISION DEFAULT NULL",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_mime VARCHAR(100) DEFAULT NULL",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_tokens INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS completion_tokens INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS total_tokens INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS model_name VARCHAR(100) DEFAULT ''",
         ]
         for stmt in migration_statements:
             try:
@@ -738,7 +743,17 @@ async def voice_turn(client_id: int, audio: UploadFile = File(...), conversation
                 audio_bytes = None
 
         asst_ext = "mp3" if "mp3" in (mime or "") else "wav"
-        asst_msg = Message(conversation_id=conversation.id, role="assistant", text=response)
+        est_p = max(1, len(transcript) // 4 + 400)
+        est_c = max(1, len(response) // 4)
+        asst_msg = Message(
+            conversation_id=conversation.id,
+            role="assistant",
+            text=response,
+            prompt_tokens=est_p,
+            completion_tokens=est_c,
+            total_tokens=est_p + est_c,
+            model_name=settings.llm_model,
+        )
         db.add(asst_msg)
         db.flush()
 
@@ -840,6 +855,10 @@ def get_client_conversation(client_id: int, conversation_id: int, db: Session = 
                 "audio_url": m.audio_url,
                 "audio_duration": round(m.audio_duration, 1) if m.audio_duration else None,
                 "audio_mime": m.audio_mime,
+                "prompt_tokens": m.prompt_tokens or 0,
+                "completion_tokens": m.completion_tokens or 0,
+                "total_tokens": m.total_tokens or 0,
+                "model_name": m.model_name or "",
             }
             for m in messages
         ],
@@ -881,6 +900,160 @@ def download_conversation_audio(client_id: int, conversation_id: int, db: Sessio
             "Content-Length": str(len(wav_bytes)),
         },
     )
+
+
+@app.get("/api/tokens/usage", dependencies=[Depends(require_admin)])
+def get_global_token_usage(db: Session = Depends(get_db)):
+    """Returns aggregated token usage metrics and estimated cost across all clients and turns."""
+    from sqlalchemy import func
+
+    # Aggregated query across all messages
+    totals = db.query(
+        func.coalesce(func.sum(Message.prompt_tokens), 0),
+        func.coalesce(func.sum(Message.completion_tokens), 0),
+        func.coalesce(func.sum(Message.total_tokens), 0),
+        func.count(Message.id),
+    ).filter(Message.total_tokens > 0).first()
+
+    prompt_total = int(totals[0] or 0) if totals else 0
+    completion_total = int(totals[1] or 0) if totals else 0
+    total_tokens = int(totals[2] or 0) if totals else 0
+    tracked_messages = int(totals[3] or 0) if totals else 0
+
+    # Per-client breakdown
+    clients = db.query(Client).all()
+    client_breakdown = []
+    for c in clients:
+        c_stats = db.query(
+            func.coalesce(func.sum(Message.prompt_tokens), 0),
+            func.coalesce(func.sum(Message.completion_tokens), 0),
+            func.coalesce(func.sum(Message.total_tokens), 0),
+            func.count(Message.id),
+        ).join(Conversation, Message.conversation_id == Conversation.id).filter(
+            Conversation.client_id == c.id,
+            Message.total_tokens > 0,
+        ).first()
+
+        p_cnt = int(c_stats[0] or 0) if c_stats else 0
+        c_cnt = int(c_stats[1] or 0) if c_stats else 0
+        t_cnt = int(c_stats[2] or 0) if c_stats else 0
+        cnt_val = int(c_stats[3] or 0) if c_stats else 0
+        cost = calculate_cost(p_cnt, c_cnt, settings.llm_model)
+
+        client_breakdown.append({
+            "client_id": c.id,
+            "client_name": c.name,
+            "executive_name": c.executive_name,
+            "company": c.company,
+            "prompt_tokens": p_cnt,
+            "completion_tokens": c_cnt,
+            "total_tokens": t_cnt,
+            "turns_count": cnt_val,
+            "estimated_cost_usd": cost,
+        })
+
+    # Recent turns with token usage
+    recent_messages = (
+        db.query(Message, Conversation.client_id)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .filter(Message.total_tokens > 0)
+        .order_by(Message.id.desc())
+        .limit(20)
+        .all()
+    )
+
+    recent_turns = [
+        {
+            "message_id": m.id,
+            "conversation_id": m.conversation_id,
+            "client_id": client_id,
+            "role": m.role,
+            "model_name": m.model_name or settings.llm_model,
+            "prompt_tokens": m.prompt_tokens or 0,
+            "completion_tokens": m.completion_tokens or 0,
+            "total_tokens": m.total_tokens or 0,
+            "estimated_cost_usd": calculate_cost(m.prompt_tokens or 0, m.completion_tokens or 0, m.model_name or settings.llm_model),
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+            "snippet": (m.text[:120] + "...") if len(m.text) > 120 else m.text,
+        }
+        for m, client_id in recent_messages
+    ]
+
+    total_cost = calculate_cost(prompt_total, completion_total, settings.llm_model)
+
+    return {
+        "status": "ok",
+        "configured_model": settings.llm_model,
+        "total_prompt_tokens": prompt_total,
+        "total_completion_tokens": completion_total,
+        "total_tokens": total_tokens,
+        "total_turns_tracked": tracked_messages,
+        "estimated_total_cost_usd": total_cost,
+        "pricing_reference": MODEL_PRICING.get(settings.llm_model, MODEL_PRICING["default"]),
+        "clients": client_breakdown,
+        "recent_turns": recent_turns,
+    }
+
+
+@app.get("/api/clients/{client_id}/tokens/usage", dependencies=[Depends(require_admin)])
+def get_client_token_usage(client_id: int, db: Session = Depends(get_db)):
+    """Returns token usage summary and recent turn metrics for a specific client."""
+    from sqlalchemy import func
+    c = db.get(Client, client_id)
+    if not c:
+        raise HTTPException(404, "Client not found")
+
+    stats = db.query(
+        func.coalesce(func.sum(Message.prompt_tokens), 0),
+        func.coalesce(func.sum(Message.completion_tokens), 0),
+        func.coalesce(func.sum(Message.total_tokens), 0),
+        func.count(Message.id),
+    ).join(Conversation, Message.conversation_id == Conversation.id).filter(
+        Conversation.client_id == client_id,
+        Message.total_tokens > 0,
+    ).first()
+
+    p_cnt = int(stats[0] or 0) if stats else 0
+    c_cnt = int(stats[1] or 0) if stats else 0
+    t_cnt = int(stats[2] or 0) if stats else 0
+    turns_cnt = int(stats[3] or 0) if stats else 0
+    cost = calculate_cost(p_cnt, c_cnt, settings.llm_model)
+
+    recent = (
+        db.query(Message)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .filter(Conversation.client_id == client_id, Message.total_tokens > 0)
+        .order_by(Message.id.desc())
+        .limit(15)
+        .all()
+    )
+
+    return {
+        "client_id": client_id,
+        "client_name": c.name,
+        "executive_name": c.executive_name,
+        "company": c.company,
+        "configured_model": settings.llm_model,
+        "prompt_tokens": p_cnt,
+        "completion_tokens": c_cnt,
+        "total_tokens": t_cnt,
+        "turns_tracked": turns_cnt,
+        "estimated_cost_usd": cost,
+        "recent_turns": [
+            {
+                "message_id": m.id,
+                "conversation_id": m.conversation_id,
+                "model_name": m.model_name or settings.llm_model,
+                "prompt_tokens": m.prompt_tokens or 0,
+                "completion_tokens": m.completion_tokens or 0,
+                "total_tokens": m.total_tokens or 0,
+                "estimated_cost_usd": calculate_cost(m.prompt_tokens or 0, m.completion_tokens or 0, m.model_name or settings.llm_model),
+                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "snippet": (m.text[:120] + "...") if len(m.text) > 120 else m.text,
+            }
+            for m in recent
+        ],
+    }
 
 
 @app.websocket("/api/clients/{client_id}/voice/realtime")

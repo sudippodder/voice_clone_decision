@@ -23,6 +23,7 @@ from .decision_workflow import (
 )
 from .services import transcribe_audio, synthesize_voice
 from .storage import save_audio_file, save_pcm_as_wav, update_conversation_metadata
+from .token_tracking import calculate_cost
 
 
 async def stream_decision_clauses(
@@ -32,6 +33,7 @@ async def stream_decision_clauses(
     memories: list,
     history: list,
     user_text: str,
+    usage_tracker: dict[str, Any] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Asynchronously streams decision sentences strictly grounded in client database evidence.
     Yields full sentences/clauses as soon as they are generated to enable sub-second voice synthesis.
@@ -51,12 +53,26 @@ async def stream_decision_clauses(
 
     # Fast-path 1: Pure greeting
     if state.get("is_pure_greeting", False):
+        if usage_tracker is not None:
+            usage_tracker.update({
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "model": "rule_based_greeting",
+            })
         greeting_text = greeting_node(state)["response"]
         yield greeting_text
         return
 
     # Fast-path 2: Insufficient database evidence
     if not state.get("has_sufficient_evidence", False):
+        if usage_tracker is not None:
+            usage_tracker.update({
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "model": "rule_based_refusal",
+            })
         refusal_text = insufficient_evidence_node(state)["response"]
         yield refusal_text
         return
@@ -202,6 +218,7 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
         "messages": messages,
         "max_completion_tokens": effective_max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if not is_reasoning_model:
         call_kwargs["temperature"] = 0.1
@@ -227,6 +244,7 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
                 "model": settings.llm_model,
                 "messages": messages,
                 "stream": True,
+                "stream_options": {"include_usage": True},
             }
             if "max_completion_tokens" in str(e).lower():
                 fallback_kwargs["max_tokens"] = effective_max_tokens
@@ -237,6 +255,19 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
     is_first_sentence = True
 
     async for chunk in response_stream:
+        # Check for usage info (OpenAI emits usage on the final chunk when include_usage=True)
+        if getattr(chunk, "usage", None) is not None and usage_tracker is not None:
+            u = chunk.usage
+            p_tok = getattr(u, "prompt_tokens", 0) or 0
+            c_tok = getattr(u, "completion_tokens", 0) or 0
+            t_tok = getattr(u, "total_tokens", 0) or (p_tok + c_tok)
+            usage_tracker["prompt_tokens"] = p_tok
+            usage_tracker["completion_tokens"] = c_tok
+            usage_tracker["total_tokens"] = t_tok
+            usage_tracker["model"] = getattr(chunk, "model", settings.llm_model) or settings.llm_model
+
+        if not chunk.choices or len(chunk.choices) == 0:
+            continue
         delta = chunk.choices[0].delta.content or ""
         if not delta:
             continue
@@ -262,6 +293,16 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
         clause = sanitize_response_node({"response": buffer.strip()})["response"]
         if clause:
             yield clause
+
+    # If usage was not returned by stream, compute safe approximation
+    if usage_tracker is not None and usage_tracker.get("total_tokens", 0) == 0:
+        est_p = max(1, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+        est_c = max(1, len(buffer) // 4)
+        usage_tracker["prompt_tokens"] = est_p
+        usage_tracker["completion_tokens"] = est_c
+        usage_tracker["total_tokens"] = est_p + est_c
+        usage_tracker["model"] = settings.llm_model
+        usage_tracker["estimated"] = True
 
 
 async def stream_elevenlabs_tts(
@@ -469,11 +510,18 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
             audio_synthesized = False
             collected_pcm_chunks: list[bytes] = []
             clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            usage_tracker: dict[str, Any] = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "model": settings.llm_model,
+                "cost_usd": 0.0,
+            }
 
             async def generate_clauses_task():
                 try:
                     async for clause in stream_decision_clauses(
-                        client_id, client_obj, profile_obj, memories_list, history_list, user_query
+                        client_id, client_obj, profile_obj, memories_list, history_list, user_query, usage_tracker=usage_tracker
                     ):
                         if clause:
                             accumulated_clauses.append(clause)
@@ -543,9 +591,31 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
             final_response_text = " ".join(accumulated_clauses).strip()
             assistant_audio_url = None
 
+            # Calculate turn cost and log to stdout for server monitoring & PM2 logs
+            turn_cost = calculate_cost(
+                usage_tracker.get("prompt_tokens", 0),
+                usage_tracker.get("completion_tokens", 0),
+                usage_tracker.get("model", settings.llm_model),
+            )
+            usage_tracker["cost_usd"] = turn_cost
+            print(
+                f"[Token Usage] Client={client_id} Conv={current_conversation_id} | "
+                f"Model={usage_tracker.get('model')} | Prompt={usage_tracker.get('prompt_tokens')} "
+                f"Completion={usage_tracker.get('completion_tokens')} Total={usage_tracker.get('total_tokens')} | "
+                f"EstCost=${turn_cost:.5f}"
+            )
+
             # Save assistant response & cloned voice audio
             if final_response_text:
-                assistant_msg = Message(conversation_id=current_conversation_id, role="assistant", text=final_response_text)
+                assistant_msg = Message(
+                    conversation_id=current_conversation_id,
+                    role="assistant",
+                    text=final_response_text,
+                    prompt_tokens=usage_tracker.get("prompt_tokens", 0),
+                    completion_tokens=usage_tracker.get("completion_tokens", 0),
+                    total_tokens=usage_tracker.get("total_tokens", 0),
+                    model_name=usage_tracker.get("model", settings.llm_model),
+                )
                 session_db.add(assistant_msg)
                 session_db.commit()
                 session_db.refresh(assistant_msg)
@@ -608,6 +678,14 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                 "conversation_id": current_conversation_id,
                 "assistant_audio_url": assistant_audio_url,
                 "user_audio_url": user_msg.audio_url if "user_msg" in locals() else None,
+                "token_usage": {
+                    "prompt_tokens": usage_tracker.get("prompt_tokens", 0),
+                    "completion_tokens": usage_tracker.get("completion_tokens", 0),
+                    "total_tokens": usage_tracker.get("total_tokens", 0),
+                    "model": usage_tracker.get("model", settings.llm_model),
+                    "cost_usd": turn_cost,
+                    "estimated": usage_tracker.get("estimated", False),
+                },
             })
         except Exception as turn_err:
             clean_err = str(turn_err).encode("ascii", "replace").decode("ascii")
