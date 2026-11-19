@@ -216,14 +216,15 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
     call_kwargs: dict[str, Any] = {
         "model": settings.llm_model,
         "messages": messages,
-        "max_completion_tokens": effective_max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if not is_reasoning_model:
-        call_kwargs["temperature"] = 0.1
-    else:
+    if is_reasoning_model:
+        call_kwargs["max_completion_tokens"] = effective_max_tokens
         call_kwargs["reasoning_effort"] = "low"
+    else:
+        call_kwargs["max_tokens"] = effective_max_tokens
+        call_kwargs["temperature"] = 0.1
 
     try:
         response_stream = await llm.chat.completions.create(**call_kwargs)
@@ -244,9 +245,12 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
                 "model": settings.llm_model,
                 "messages": messages,
                 "stream": True,
-                "stream_options": {"include_usage": True},
             }
-            if "max_completion_tokens" in str(e).lower():
+            if "stream_options" not in str(e).lower():
+                fallback_kwargs["stream_options"] = {"include_usage": True}
+            if "max_tokens" in str(e).lower():
+                fallback_kwargs["max_completion_tokens"] = effective_max_tokens
+            else:
                 fallback_kwargs["max_tokens"] = effective_max_tokens
             response_stream = await llm.chat.completions.create(**fallback_kwargs)
 

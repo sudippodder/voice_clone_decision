@@ -6,15 +6,25 @@ class Settings(BaseSettings):
     redis_url: str = "redis://redis:6379/0"
     cors_origins: str = "http://localhost:3000"
     admin_api_key: str = "change-me"
-    openai_api_key: str = ""
-    openai_base_url: str = "https://api.openai.com/v1"
-    llm_model: str = "gpt-4o-mini"
+    openai_api_key: str = Field(default="", validation_alias=AliasChoices("openai_api_key", "grok_api_key", "xai_api_key"))
+    openai_base_url: str = Field(default="https://api.openai.com/v1", validation_alias=AliasChoices("openai_base_url", "grok_base_url", "xai_base_url"))
+    llm_model: str = Field(default="gpt-4o-mini", validation_alias=AliasChoices("llm_model", "grok_model", "xai_model"))
     elevenlabs_api_key: str = ""
     elevenlabs_model_id: str = "eleven_multilingual_v2"
     embedding_model: str = "text-embedding-3-small"
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
     neo4j_uri: str = ""
     neo4j_user: str = Field(default="neo4j", validation_alias=AliasChoices("neo4j_user", "neo4j_username"))
     neo4j_password: str = "change-this-neo4j-password"
+
+    def model_post_init(self, __context):
+        # Auto-detect Grok / xAI key format (keys start with 'xai-')
+        if self.openai_api_key and self.openai_api_key.strip().startswith("xai-"):
+            if self.openai_base_url == "https://api.openai.com/v1":
+                self.openai_base_url = "https://api.x.ai/v1"
+            if self.llm_model.startswith("gpt-"):
+                self.llm_model = "grok-2-latest"
 
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
 

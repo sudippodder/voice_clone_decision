@@ -19,14 +19,22 @@ STOPWORDS = {
 _EMBED_CACHE: dict[str, list[float]] = {}
 
 def embed_text(content: str) -> list[float] | None:
-    if not settings.openai_api_key or not content.strip():
+    api_key = settings.embedding_api_key or settings.openai_api_key
+    base_url = settings.embedding_base_url or settings.openai_base_url
+    if not api_key or not content.strip():
         return None
     cache_key = content.strip().lower()[:500]
     if cache_key in _EMBED_CACHE:
         return _EMBED_CACHE[cache_key]
+
+    model_to_use = settings.embedding_model
+    # If using xAI/Grok directly and embedding model is still default text-embedding-3-small
+    if "x.ai" in (base_url or "").lower() and "text-embedding" in model_to_use.lower():
+        model_to_use = "grok-embedding-small"
+
     try:
-        client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
-        response = client.embeddings.create(model=settings.embedding_model, input=content[:8000])
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        response = client.embeddings.create(model=model_to_use, input=content[:8000])
         emb = response.data[0].embedding
         if len(_EMBED_CACHE) > 500:
             _EMBED_CACHE.clear()
@@ -34,14 +42,16 @@ def embed_text(content: str) -> list[float] | None:
         return emb
     except Exception as err:
         if "connect" in str(err).lower():
-            # Fallback in case of dead environment proxy
-            direct_http = httpx.Client(trust_env=False, timeout=30.0)
-            direct_client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url, http_client=direct_http)
-            response = direct_client.embeddings.create(model=settings.embedding_model, input=content[:8000])
-            emb = response.data[0].embedding
-            _EMBED_CACHE[cache_key] = emb
-            return emb
-        print(f"Warning: Failed to generate embedding: {err}")
+            try:
+                direct_http = httpx.Client(trust_env=False, timeout=30.0)
+                direct_client = OpenAI(api_key=api_key, base_url=base_url, http_client=direct_http)
+                response = direct_client.embeddings.create(model=model_to_use, input=content[:8000])
+                emb = response.data[0].embedding
+                _EMBED_CACHE[cache_key] = emb
+                return emb
+            except Exception:
+                pass
+        print(f"Warning: Failed to generate embedding with model {model_to_use}: {err}")
         return None
 
 def split_content_into_chunks(content: str, max_chars: int = 1200, overlap: int = 150) -> list[str]:

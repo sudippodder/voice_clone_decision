@@ -11,6 +11,12 @@ MODEL_PRICING: dict[str, tuple[float, float]] = {
     "o1": (15.00, 60.00),
     "o1-mini": (1.10, 4.40),
     "o3-mini": (1.10, 4.40),
+    "grok-2-mini": (0.20, 1.00),
+    "grok-3-mini": (0.20, 1.00),
+    "grok-beta": (2.00, 10.00),
+    "grok-2": (2.00, 10.00),
+    "grok-3": (2.00, 10.00),
+    "grok": (2.00, 10.00),
     "default": (0.50, 1.50),
 }
 
