@@ -1006,11 +1006,12 @@ def get_global_token_usage(db: Session = Depends(get_db)):
 
     # Recent turns with token usage
     recent_messages = (
-        db.query(Message, Conversation.client_id)
+        db.query(Message, Conversation.client_id, Client.name, Client.executive_name)
         .join(Conversation, Message.conversation_id == Conversation.id)
+        .join(Client, Conversation.client_id == Client.id)
         .filter(Message.total_tokens > 0)
         .order_by(Message.id.desc())
-        .limit(20)
+        .limit(50)
         .all()
     )
 
@@ -1019,6 +1020,8 @@ def get_global_token_usage(db: Session = Depends(get_db)):
             "message_id": m.id,
             "conversation_id": m.conversation_id,
             "client_id": client_id,
+            "client_name": c_name,
+            "executive_name": e_name,
             "role": m.role,
             "model_name": m.model_name or settings.llm_model,
             "prompt_tokens": m.prompt_tokens or 0,
@@ -1026,9 +1029,9 @@ def get_global_token_usage(db: Session = Depends(get_db)):
             "total_tokens": m.total_tokens or 0,
             "estimated_cost_usd": calculate_cost(m.prompt_tokens or 0, m.completion_tokens or 0, m.model_name or settings.llm_model),
             "created_at": m.created_at.isoformat() if m.created_at else None,
-            "snippet": (m.text[:120] + "...") if len(m.text) > 120 else m.text,
+            "snippet": (m.text[:140] + "...") if len(m.text) > 140 else m.text,
         }
-        for m, client_id in recent_messages
+        for m, client_id, c_name, e_name in recent_messages
     ]
 
     total_cost = calculate_cost(prompt_total, completion_total, settings.llm_model)

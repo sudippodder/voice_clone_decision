@@ -38,6 +38,15 @@ export default function VoicesPage() {
               <span>🎙</span>
               <span>Voice Clones</span>
             </Link>
+
+            <Link
+              id="nav-tab-tokens"
+              href="/tokens"
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:text-white hover:bg-slate-800/50 transition-all"
+            >
+              <span>🪙</span>
+              <span>Token &amp; Spend</span>
+            </Link>
           </nav>
         ) : (
           <div className="hidden md:block text-xs text-slate-500">
