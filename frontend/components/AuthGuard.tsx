@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { getApiUrl } from '../utils/api';
+import { clearAdminKey, getAdminKey, getApiUrl, setAdminKey } from '../utils/api';
 
 const SESSION_KEY = 'exec_voice_agent_session';
 
@@ -20,21 +20,43 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
 
-  // Check saved session on mount
+  // Verify saved session against backend on mount
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(SESSION_KEY);
-      if (saved) {
-        const parsed: SessionData = JSON.parse(saved);
-        if (parsed.username === 'admin') {
-          setIsAuthenticated(true);
+    let active = true;
+    async function verifySession() {
+      try {
+        const saved = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+        const adminKey = getAdminKey();
+        if (!saved || !adminKey) {
+          if (active) setIsAuthenticated(false);
           return;
         }
+        const parsed: SessionData = JSON.parse(saved);
+        if (!parsed?.username) {
+          if (active) setIsAuthenticated(false);
+          return;
+        }
+        const res = await fetch(`${getApiUrl()}/api/auth/verify`, {
+          headers: { 'X-Admin-Key': adminKey },
+        });
+        if (res.ok) {
+          if (active) setIsAuthenticated(true);
+          return;
+        }
+        localStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(SESSION_KEY);
+        clearAdminKey();
+      } catch {
+        localStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(SESSION_KEY);
+        clearAdminKey();
       }
-    } catch {
-      localStorage.removeItem(SESSION_KEY);
+      if (active) setIsAuthenticated(false);
     }
-    setIsAuthenticated(false);
+    verifySession();
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function handleLogin(e: React.FormEvent) {
@@ -56,61 +78,27 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
 
       const data = await res.json().catch(() => ({}));
 
-      if (res.ok && data.success) {
+      if (res.ok && data.success && data.admin_api_key) {
+        const sessionPayload = JSON.stringify({
+          username: data.username || username.trim(),
+          token: data.token || 'admin-session',
+          loginTime: Date.now(),
+        });
+        localStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(SESSION_KEY);
         if (rememberMe) {
-          localStorage.setItem(
-            SESSION_KEY,
-            JSON.stringify({
-              username: 'admin',
-              token: data.token || 'admin-session',
-              loginTime: Date.now(),
-            })
-          );
+          localStorage.setItem(SESSION_KEY, sessionPayload);
         } else {
-          sessionStorage.setItem(
-            SESSION_KEY,
-            JSON.stringify({
-              username: 'admin',
-              token: data.token || 'admin-session',
-              loginTime: Date.now(),
-            })
-          );
+          sessionStorage.setItem(SESSION_KEY, sessionPayload);
         }
+        setAdminKey(data.admin_api_key, rememberMe);
         setIsAuthenticated(true);
         setErrorMsg('');
       } else {
-        // Fallback check if backend call failed or was unauthenticated
-        if (username.trim() === 'admin' && password === 'pass123') {
-          localStorage.setItem(
-            SESSION_KEY,
-            JSON.stringify({
-              username: 'admin',
-              token: 'admin-fallback-token',
-              loginTime: Date.now(),
-            })
-          );
-          setIsAuthenticated(true);
-          setErrorMsg('');
-        } else {
-          setErrorMsg(data.detail || 'Invalid username or password. Please use admin / pass123');
-        }
+        setErrorMsg(data.detail || 'Invalid username or password.');
       }
     } catch {
-      // Local fallback in case backend is momentarily restarting
-      if (username.trim() === 'admin' && password === 'pass123') {
-        localStorage.setItem(
-          SESSION_KEY,
-          JSON.stringify({
-            username: 'admin',
-            token: 'admin-local-token',
-            loginTime: Date.now(),
-          })
-        );
-        setIsAuthenticated(true);
-        setErrorMsg('');
-      } else {
-        setErrorMsg('Invalid username or password. Check credentials and retry.');
-      }
+      setErrorMsg('Unable to reach authentication server. Please verify backend is running.');
     } finally {
       setLoading(false);
     }
@@ -119,6 +107,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   function handleLogout() {
     localStorage.removeItem(SESSION_KEY);
     sessionStorage.removeItem(SESSION_KEY);
+    clearAdminKey();
     setIsAuthenticated(false);
     setPassword('');
     setErrorMsg('');

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getApiUrl, getWsUrl, getAdminKey } from '../utils/api';
+import { getApiUrl, getWsUrl, getAdminKey, withAdminKeyQuery } from '../utils/api';
 
 export type TokenUsageInfo = {
   prompt_tokens: number;
@@ -12,6 +12,29 @@ export type TokenUsageInfo = {
   estimated?: boolean;
 };
 
+export type LatencyMetricsInfo = {
+  stt_ms: number;
+  db_load_ms: number;
+  retrieval_total_ms: number;
+  embedding_ms: number;
+  vector_db_ms: number;
+  graph_ms: number;
+  sql_ms: number;
+  llm_ttft_ms: number;
+  llm_total_ms: number;
+  tts_first_audio_ms: number;
+  first_result_ms: number;
+  total_fetch_ms: number;
+  total_turn_ms: number;
+  chunks_scanned: number;
+  embed_cache_hit: boolean;
+  chunk_cache_hit: boolean;
+  fast_path?: string | null;
+  is_slow: boolean;
+  bottleneck_stage: string;
+  reasons: string[];
+};
+
 export type DiscussionTurn = {
   id: string | number;
   userText: string;
@@ -19,6 +42,7 @@ export type DiscussionTurn = {
   timestamp: string;
   audioUrl?: string | null;
   tokenUsage?: TokenUsageInfo | null;
+  latencyMetrics?: LatencyMetricsInfo | null;
 };
 
 function estimateClientCost(prompt: number, completion: number, model: string): number {
@@ -233,6 +257,12 @@ export function VoiceAgent({ data }: { data: any }) {
   const [lastTurnTokens, setLastTurnTokens] = useState<TokenUsageInfo | null>(null);
   const [sessionTotalTokens, setSessionTotalTokens] = useState<number>(0);
   const [sessionTotalCost, setSessionTotalCost] = useState<number>(0);
+
+  // Search & Fetch Latency Diagnostics
+  const [lastTurnLatency, setLastTurnLatency] = useState<LatencyMetricsInfo | null>(null);
+  const [liveSearchElapsedMs, setLiveSearchElapsedMs] = useState<number>(0);
+  const [expandedLatencyTurnId, setExpandedLatencyTurnId] = useState<string | number | null>(null);
+  const searchStartRef = useRef<number | null>(null);
 
   // Discussion History & Pagination (default to newest first)
   const [discussions, setDiscussions] = useState<DiscussionTurn[]>([]);
@@ -532,9 +562,10 @@ export function VoiceAgent({ data }: { data: any }) {
 
     try {
       const base = getWsUrl();
-      const wsUrl = `${base}/api/clients/${data.client.id}/voice/realtime`;
+      const wsBaseUrl = `${base}/api/clients/${data.client.id}/voice/realtime`;
+      const wsUrl = withAdminKeyQuery(wsBaseUrl);
       setWsStatusMsg('Connecting…');
-      console.log('[VoiceAgent] Connecting WebSocket to:', wsUrl);
+      console.log('[VoiceAgent] Connecting WebSocket to:', wsBaseUrl);
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -649,7 +680,20 @@ export function VoiceAgent({ data }: { data: any }) {
           } else if (msg.type === 'agent_thinking') {
             setBusy(true);
             busyRef.current = true;
-            setBusyStep('Executive reasoning from database records…');
+            if (!searchStartRef.current) {
+              searchStartRef.current = performance.now();
+              setLiveSearchElapsedMs(0);
+            }
+            setBusyStep(msg.stage || 'Searching database & knowledge chunks…');
+          } else if (msg.type === 'retrieval_status') {
+            const retMs = Math.round(msg.retrieval_total_ms || 0);
+            const chunks = msg.chunks_scanned || 0;
+            const cacheNote = msg.chunk_cache_hit ? 'cached' : 'DB';
+            if (msg.fast_path === 'greeting') {
+              setBusyStep(`Greeting matched in ${retMs}ms • Preparing reply…`);
+            } else {
+              setBusyStep(`Searched ${chunks} chunks (${cacheNote}) in ${retMs}ms • Generating answer…`);
+            }
           } else if (msg.type === 'agent_text_chunk') {
             setBusy(false);
             busyRef.current = false;
@@ -741,19 +785,29 @@ export function VoiceAgent({ data }: { data: any }) {
               setSessionTotalTokens((prev) => prev + (tu.total_tokens || 0));
               setSessionTotalCost((prev) => prev + (tu.cost_usd || 0));
             }
+            if (msg.latency_metrics) {
+              setLastTurnLatency(msg.latency_metrics);
+            }
+            searchStartRef.current = null;
+            setLiveSearchElapsedMs(0);
 
             // Commit completed turn to discussion history
             const finalAssistant = (msg.full_response || responseRef.current || '').trim();
             const finalUser = (transcriptRef.current || '').trim();
             if (finalUser || finalAssistant) {
+              const newTurnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
               const newTurn: DiscussionTurn = {
-                id: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                id: newTurnId,
                 userText: finalUser,
                 assistantText: finalAssistant,
                 timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 audioUrl: turnAudioUrl,
                 tokenUsage: msg.token_usage || null,
+                latencyMetrics: msg.latency_metrics || null,
               };
+              if (msg.latency_metrics?.is_slow) {
+                setExpandedLatencyTurnId(newTurnId);
+              }
               setDiscussions((prev) => {
                 if (
                   prev.length > 0 &&
@@ -775,11 +829,15 @@ export function VoiceAgent({ data }: { data: any }) {
             stopAudioInternal();
             setBusy(false);
             setBusyStep('');
+            searchStartRef.current = null;
+            setLiveSearchElapsedMs(0);
           } else if (msg.type === 'error') {
             setError(msg.message || 'Real-time voice error');
             setWsStatusMsg(msg.message || 'Server error');
             setBusy(false);
             setBusyStep('');
+            searchStartRef.current = null;
+            setLiveSearchElapsedMs(0);
           }
         } catch (e) {
           console.error('Error handling WebSocket message:', e);
@@ -800,7 +858,7 @@ export function VoiceAgent({ data }: { data: any }) {
             'Real-time voice stream went offline. Reconnecting automatically…'
           );
           prevNetworkStatusRef.current = 'offline';
-          const shortUrl = wsUrl.replace(/^wss?:\/\//, '');
+          const shortUrl = wsBaseUrl.replace(/^wss?:\/\//, '');
           const reasonText =
             evt.code === 1008
               ? 'Voice configuration needed (code 1008)'
@@ -820,7 +878,7 @@ export function VoiceAgent({ data }: { data: any }) {
       };
 
       ws.onerror = (err) => {
-        console.warn('[VoiceAgent] WebSocket error on:', wsUrl, err);
+        console.warn('[VoiceAgent] WebSocket error on:', wsBaseUrl, err);
         if (wsRef.current === ws) {
           setWsConnected(false);
           setNetworkStatus('offline');
@@ -831,7 +889,7 @@ export function VoiceAgent({ data }: { data: any }) {
             'Network connection error encountered on real-time voice stream.'
           );
           prevNetworkStatusRef.current = 'offline';
-          const shortUrl = wsUrl.replace(/^wss?:\/\//, '');
+          const shortUrl = wsBaseUrl.replace(/^wss?:\/\//, '');
           setWsStatusMsg(`Failed to connect to ${shortUrl}`);
         }
         if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
@@ -887,6 +945,22 @@ export function VoiceAgent({ data }: { data: any }) {
       }
     };
   }, []);
+
+  // Live elapsed timer while searching / fetching result
+  useEffect(() => {
+    if (!busy) {
+      return;
+    }
+    if (!searchStartRef.current) {
+      searchStartRef.current = performance.now();
+    }
+    const id = setInterval(() => {
+      if (searchStartRef.current) {
+        setLiveSearchElapsedMs(Math.round(performance.now() - searchStartRef.current));
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, [busy]);
 
   // Timer logic during active recording
   useEffect(() => {
@@ -1265,13 +1339,15 @@ export function VoiceAgent({ data }: { data: any }) {
 
   // --- SUBMIT TURN (STREAMING WEBSOCKET WITH HTTP FALLBACK) ---
   async function submitTurn(blob: Blob) {
+    searchStartRef.current = performance.now();
+    setLiveSearchElapsedMs(0);
     setBusy(true);
     busyRef.current = true;
     if (pingTimeoutRef.current) {
       clearTimeout(pingTimeoutRef.current);
       pingTimeoutRef.current = null;
     }
-    setBusyStep('Connecting to real-time decision stream…');
+    setBusyStep('Connecting & uploading audio for search…');
 
     // If WebSocket is currently establishing connection, wait briefly
     if (wsRef.current && (wsRef.current.readyState as number) === WebSocket.CONNECTING) {
@@ -1387,6 +1463,8 @@ export function VoiceAgent({ data }: { data: any }) {
     } finally {
       setBusy(false);
       setBusyStep('');
+      searchStartRef.current = null;
+      setLiveSearchElapsedMs(0);
     }
   }
 
@@ -1447,13 +1525,15 @@ export function VoiceAgent({ data }: { data: any }) {
       ctx.resume().catch(() => {});
     }
 
+    searchStartRef.current = performance.now();
+    setLiveSearchElapsedMs(0);
     setBusy(true);
     busyRef.current = true;
     if (pingTimeoutRef.current) {
       clearTimeout(pingTimeoutRef.current);
       pingTimeoutRef.current = null;
     }
-    setBusyStep('Executive reasoning from database records…');
+    setBusyStep('Searching database & knowledge chunks…');
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -1689,9 +1769,14 @@ export function VoiceAgent({ data }: { data: any }) {
               </span>
             )
           ) : busy ? (
-            <span className="text-violet-300 flex items-center justify-center gap-2">
+            <span className="text-violet-300 flex items-center justify-center gap-2 flex-wrap">
               <span className="w-4 h-4 border-2 border-violet-400 border-t-transparent rounded-full animate-spin" />
-              {busyStep || 'Streaming decision reasoning and synthesizing voice…'}
+              <span>{busyStep || 'Streaming decision reasoning and synthesizing voice…'}</span>
+              {liveSearchElapsedMs > 0 && (
+                <span className="font-mono text-xs px-2 py-0.5 rounded bg-violet-950/70 border border-violet-500/40 text-violet-200">
+                  {(liveSearchElapsedMs / 1000).toFixed(1)}s
+                </span>
+              )}
             </span>
           ) : isPlaying ? (
             <span className="text-emerald-300 font-semibold flex items-center justify-center gap-2">
@@ -2029,6 +2114,70 @@ export function VoiceAgent({ data }: { data: any }) {
                 </div>
               </div>
 
+              {/* Search & Fetch Latency Telemetry */}
+              <div className="pt-2 border-t border-slate-800/80">
+                <div className="flex items-center justify-between mb-2 flex-wrap gap-1.5">
+                  <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <span>⏱️</span> Search &amp; Fetch Latency Telemetry
+                  </label>
+                  {lastTurnLatency && (
+                    <span
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                        lastTurnLatency.is_slow
+                          ? 'text-amber-300 bg-amber-950/60 border-amber-500/40'
+                          : 'text-emerald-400 bg-emerald-950/60 border-emerald-500/40'
+                      }`}
+                    >
+                      Fetch: {(lastTurnLatency.total_fetch_ms / 1000).toFixed(2)}s • Total: {(lastTurnLatency.total_turn_ms / 1000).toFixed(2)}s
+                    </span>
+                  )}
+                </div>
+                {lastTurnLatency ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                      <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                        <div className="text-slate-500 text-[10px] uppercase">DB &amp; Vector Search</div>
+                        <div className="font-semibold text-slate-200 mt-0.5">
+                          {Math.round(lastTurnLatency.retrieval_total_ms)}ms
+                          {lastTurnLatency.chunk_cache_hit ? ' (cached)' : ''}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                        <div className="text-slate-500 text-[10px] uppercase">Embedding API</div>
+                        <div className="font-semibold text-slate-200 mt-0.5">
+                          {Math.round(lastTurnLatency.embedding_ms)}ms
+                          {lastTurnLatency.embed_cache_hit ? ' (hit)' : ''}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                        <div className="text-slate-500 text-[10px] uppercase">AI First Words</div>
+                        <div className="font-semibold text-slate-200 mt-0.5">
+                          {Math.round(lastTurnLatency.llm_ttft_ms)}ms
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-[#101625] border border-slate-800">
+                        <div className="text-slate-500 text-[10px] uppercase">Whisper STT / TTS</div>
+                        <div className="font-semibold text-slate-200 mt-0.5">
+                          {Math.round(lastTurnLatency.stt_ms)}ms / {Math.round(lastTurnLatency.tts_first_audio_ms)}ms
+                        </div>
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#101625] border border-slate-800 text-[11px] text-slate-300 space-y-1">
+                      <div className="font-semibold text-slate-200">
+                        Primary Bottleneck: <span className="text-violet-300">{lastTurnLatency.bottleneck_stage}</span>
+                      </div>
+                      {lastTurnLatency.reasons.map((r, i) => (
+                        <div key={i} className="text-slate-400">• {r}</div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 italic">
+                    Ask a question to inspect step-by-step search &amp; fetch timing.
+                  </div>
+                )}
+              </div>
+
               {/* Debug Advice Banner */}
               <div className="text-[11px] text-slate-400 leading-relaxed bg-[#131a2c] p-2.5 rounded-lg border border-slate-800">
                 <strong className="text-slate-200">Diagnostics Guide:</strong>
@@ -2041,6 +2190,65 @@ export function VoiceAgent({ data }: { data: any }) {
             </div>
           )}
         </div>
+
+        {/* Automatic Slow Search Reason & Fetch Time Alert */}
+        {lastTurnLatency && lastTurnLatency.is_slow && !busy && (
+          <div className="mt-5 p-4 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs text-left space-y-2 shadow-lg">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="font-bold flex items-center gap-2 text-amber-300">
+                <span>⏱️</span>
+                <span>
+                  Last Search Took {(lastTurnLatency.total_fetch_ms / 1000).toFixed(2)}s to Fetch Result
+                  {lastTurnLatency.total_turn_ms > lastTurnLatency.total_fetch_ms
+                    ? ` (${(lastTurnLatency.total_turn_ms / 1000).toFixed(2)}s full turn)`
+                    : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastTurnLatency(null)}
+                className="text-slate-400 hover:text-white text-[11px] px-1.5 py-0.5 rounded hover:bg-white/10"
+                title="Dismiss diagnostic alert"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="text-[11px] text-amber-100/90 space-y-1">
+              <div className="font-semibold text-amber-300">
+                Why it took time (Bottleneck: {lastTurnLatency.bottleneck_stage}):
+              </div>
+              {lastTurnLatency.reasons.map((reason, idx) => (
+                <div key={idx} className="pl-2 text-slate-200">• {reason}</div>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5 pt-1 font-mono text-[10px] text-slate-300">
+              {lastTurnLatency.stt_ms > 0 && (
+                <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                  Whisper STT: {Math.round(lastTurnLatency.stt_ms)}ms
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                Embedding API: {Math.round(lastTurnLatency.embedding_ms)}ms{lastTurnLatency.embed_cache_hit ? ' (cached)' : ''}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                DB/Vector ({lastTurnLatency.chunks_scanned} chunks): {Math.round(lastTurnLatency.vector_db_ms + lastTurnLatency.sql_ms)}ms{lastTurnLatency.chunk_cache_hit ? ' (cached)' : ''}
+              </span>
+              {lastTurnLatency.graph_ms > 0 && (
+                <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                  Graph DB: {Math.round(lastTurnLatency.graph_ms)}ms
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                AI First Words: {Math.round(lastTurnLatency.llm_ttft_ms)}ms
+              </span>
+              {lastTurnLatency.tts_first_audio_ms > 0 && (
+                <span className="px-2 py-0.5 rounded bg-black/40 border border-slate-700">
+                  Voice TTS: {Math.round(lastTurnLatency.tts_first_audio_ms)}ms
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Missing Voice Warning Notice */}
         {!isVoiceReady && (
@@ -2200,6 +2408,24 @@ export function VoiceAgent({ data }: { data: any }) {
                           <span className="text-emerald-400">${turn.tokenUsage.cost_usd.toFixed(4)}</span>
                         </span>
                       )}
+                      {turn.latencyMetrics && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedLatencyTurnId((prev) => (prev === turn.id ? null : turn.id))
+                          }
+                          className={`font-mono text-[10px] px-2 py-0.5 rounded border flex items-center gap-1 cursor-pointer transition ${
+                            turn.latencyMetrics.is_slow
+                              ? 'text-amber-300 bg-amber-950/60 border-amber-500/40 hover:bg-amber-900/60'
+                              : 'text-emerald-300 bg-emerald-950/40 border-emerald-500/30 hover:bg-emerald-900/50'
+                          }`}
+                          title="Click to view fetch timing & bottleneck reason"
+                        >
+                          <span>⏱️</span>
+                          <span>{(turn.latencyMetrics.total_fetch_ms / 1000).toFixed(2)}s</span>
+                          {turn.latencyMetrics.is_slow && <span>• Slow ▾</span>}
+                        </button>
+                      )}
                     </div>
 
                     {turn.audioUrl && (
@@ -2217,6 +2443,30 @@ export function VoiceAgent({ data }: { data: any }) {
                       </button>
                     )}
                   </div>
+
+                  {turn.latencyMetrics && expandedLatencyTurnId === turn.id && (
+                    <div className="p-3 rounded-xl bg-[#090d18] border border-amber-500/30 text-[11px] space-y-1.5">
+                      <div className="flex items-center justify-between flex-wrap gap-1 font-semibold text-amber-300">
+                        <span>
+                          ⏱️ Fetch Time: {(turn.latencyMetrics.total_fetch_ms / 1000).toFixed(2)}s
+                          {' '}({Math.round(turn.latencyMetrics.total_fetch_ms)}ms) • Bottleneck: {turn.latencyMetrics.bottleneck_stage}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          Full turn: {(turn.latencyMetrics.total_turn_ms / 1000).toFixed(2)}s
+                        </span>
+                      </div>
+                      {turn.latencyMetrics.reasons.map((r, i) => (
+                        <div key={i} className="text-slate-300">• {r}</div>
+                      ))}
+                      <div className="flex flex-wrap gap-1.5 pt-1 font-mono text-[10px] text-slate-400">
+                        {turn.latencyMetrics.stt_ms > 0 && <span>STT: {Math.round(turn.latencyMetrics.stt_ms)}ms</span>}
+                        <span>• Embed: {Math.round(turn.latencyMetrics.embedding_ms)}ms</span>
+                        <span>• DB/Vec: {Math.round(turn.latencyMetrics.retrieval_total_ms)}ms ({turn.latencyMetrics.chunks_scanned} chk)</span>
+                        <span>• AI First: {Math.round(turn.latencyMetrics.llm_ttft_ms)}ms</span>
+                        {turn.latencyMetrics.tts_first_audio_ms > 0 && <span>• TTS: {Math.round(turn.latencyMetrics.tts_first_audio_ms)}ms</span>}
+                      </div>
+                    </div>
+                  )}
 
                   {turn.userText && (
                     <div className="p-4 rounded-xl bg-[#0b101c] border-l-4 border-l-slate-400 border border-slate-800/80">

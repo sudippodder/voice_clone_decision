@@ -1,19 +1,20 @@
 import base64
 from pathlib import Path
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from .config import settings
 from .db import Base, engine, get_db
 from .models import Client, ExecutiveProfile, Memory, Conversation, Message, CommunicationSituation, ExecutiveProfileVersion, ExecutiveProfileRecord, KnowledgeChunk, VoiceClone
 from .graph_memory import upsert_memory, delete_client_graph
-from .vector_memory import save_chunks
+from .vector_memory import save_chunks, invalidate_chunk_cache
 from pypdf import PdfReader
 import io
 import json
+import secrets
 from datetime import datetime
 from .schemas import ClientCreate, ClientUpdate, ProfileUpdate, MemoryCreate, VoiceConfig, VoiceCloneCreate, VoiceCloneUpdate, VoiceTestRequest, LoginRequest
-from .security import require_admin
+from .security import require_admin, verify_admin_key, get_client_ip, enforce_rate_limit, enforce_daily_spend_budget
 from .services import clone_voice, generate_response, synthesize_voice, transcribe_audio
 from .storage import save_audio_file, save_pcm_as_wav, update_conversation_metadata, get_concatenated_call_audio, RECORDINGS_DIR
 from .token_tracking import calculate_cost, MODEL_PRICING
@@ -24,10 +25,10 @@ from fastapi.responses import Response
 app = FastAPI(title="Executive Voice Agent API", version="0.1.0")
 
 app.mount("/recordings", StaticFiles(directory=str(RECORDINGS_DIR)), name="recordings")
-#app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in settings.cors_origins.split(",")], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+allowed_origins = [x.strip() for x in settings.cors_origins.split(",") if x.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=".*",
+    allow_origins=allowed_origins or ["http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -35,6 +36,10 @@ app.add_middleware(
 
 @app.on_event("startup")
 def startup():
+    if settings.admin_api_key in {"", "change-me", "change-this-admin-key"}:
+        print("[SECURITY WARNING] ADMIN_API_KEY is using an insecure default/empty value! Set a strong random ADMIN_API_KEY in .env.")
+    if settings.admin_password == "pass123":
+        print("[SECURITY WARNING] ADMIN_PASSWORD is using the default 'pass123'! Set a strong ADMIN_PASSWORD in .env.")
     with engine.begin() as conn:
         try:
             conn.execute(__import__("sqlalchemy").text("CREATE EXTENSION IF NOT EXISTS vector"))
@@ -106,20 +111,26 @@ def health():
     return {"status": "ok"}
 
 @app.post("/api/auth/login")
-def api_login(payload: LoginRequest):
-    if payload.username == "admin" and payload.password == "pass123":
-        admin_key = settings.admin_api_key or "change-this-admin-key"
-        token = f"admin-session-{admin_key}"
+def api_login(payload: LoginRequest, request: Request):
+    enforce_rate_limit(f"login:{get_client_ip(request)}", settings.max_login_attempts_per_minute, 60)
+    if (
+        secrets.compare_digest(payload.username, settings.admin_username)
+        and secrets.compare_digest(payload.password, settings.admin_password)
+    ):
+        admin_key = (settings.admin_api_key or "").strip()
+        if not admin_key:
+            raise HTTPException(status_code=500, detail="Server ADMIN_API_KEY is not configured")
+        token = f"admin-session-{secrets.token_urlsafe(24)}"
         return {
             "ok": True,
             "success": True,
             "user": {
-                "username": "admin",
+                "username": settings.admin_username,
                 "name": "Administrator",
                 "role": "admin",
                 "email": "admin@executivemind.ai",
             },
-            "username": "admin",
+            "username": settings.admin_username,
             "token": token,
             "access_token": token,
             "admin_api_key": admin_key,
@@ -130,9 +141,9 @@ def api_login(payload: LoginRequest):
 
 @app.get("/api/auth/verify")
 def api_verify(x_admin_key: str | None = Header(default=None)):
-    if settings.admin_api_key and x_admin_key != settings.admin_api_key:
+    if not verify_admin_key(x_admin_key):
         raise HTTPException(status_code=401, detail="Session expired or invalid")
-    return {"authenticated": True, "username": "admin"}
+    return {"authenticated": True, "username": settings.admin_username}
 
 
 @app.get("/api/clients", dependencies=[Depends(require_admin)])
@@ -595,11 +606,14 @@ def add_memory(client_id: int, payload: MemoryCreate, db: Session = Depends(get_
     return m
 
 @app.post("/api/clients/{client_id}/knowledge/upload", dependencies=[Depends(require_admin)])
-async def upload_knowledge(client_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_knowledge(client_id: int, request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    enforce_rate_limit(f"upload:{get_client_ip(request)}", 10, 60)
     c = db.get(Client, client_id)
     if not c:
         raise HTTPException(404, "Client not found")
     raw = await file.read()
+    if len(raw) > settings.max_knowledge_upload_bytes:
+        raise HTTPException(413, "Uploaded file exceeds maximum allowed size (10 MB).")
     name = file.filename or "upload.txt"
     try:
         if name.lower().endswith(".pdf"):
@@ -679,6 +693,7 @@ def delete_knowledge_source(client_id: int, source_name: str, db: Session = Depe
         Memory.title == source_name
     ).delete(synchronize_session=False)
     db.commit()
+    invalidate_chunk_cache(client_id)
     return {"ok": True, "deleted_chunks": deleted_chunks, "source_name": source_name}
 
 @app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_admin)])
@@ -688,7 +703,9 @@ def delete_memory(memory_id: int, db: Session = Depends(get_db)):
     db.delete(m); db.commit(); return {"ok": True}
 
 @app.post("/api/clients/{client_id}/voice/turn", dependencies=[Depends(require_admin)])
-async def voice_turn(client_id: int, audio: UploadFile = File(...), conversation_id: int | None = Form(default=None), db: Session = Depends(get_db)):
+async def voice_turn(client_id: int, request: Request, audio: UploadFile = File(...), conversation_id: int | None = Form(default=None), db: Session = Depends(get_db)):
+    enforce_rate_limit(f"voice_turn:{get_client_ip(request)}", settings.max_turns_per_minute, 60)
+    enforce_daily_spend_budget(db)
     c = db.get(Client, client_id)
     if not c or not c.profile: raise HTTPException(404, "Client/profile not found")
     p = c.profile
@@ -697,6 +714,8 @@ async def voice_turn(client_id: int, audio: UploadFile = File(...), conversation
     raw = await audio.read()
     if not raw or len(raw) < 1000:
         raise HTTPException(400, "Audio recording was too short or silent. Please speak clearly for at least 1-2 seconds.")
+    if len(raw) > settings.max_audio_upload_bytes:
+        raise HTTPException(413, "Audio payload exceeds maximum allowed size (10 MB).")
     try:
         transcript = transcribe_audio(raw, audio.filename or "audio.webm", client_name=c.executive_name)
         if not transcript or not transcript.strip():
@@ -730,7 +749,13 @@ async def voice_turn(client_id: int, audio: UploadFile = File(...), conversation
 
         previous = db.query(Message).filter(Message.conversation_id == conversation.id).order_by(Message.id.asc()).all()
         history = [{"role": m.role, "text": m.text} for m in previous]
-        memories = db.query(Memory).filter(Memory.client_id == client_id).all()
+        memories = (
+            db.query(Memory)
+            .filter(Memory.client_id == client_id)
+            .order_by(Memory.id.desc())
+            .limit(settings.max_prompt_memories)
+            .all()
+        )
         response = generate_response(client_id, c, p, memories, history, transcript)
 
         audio_bytes = None

@@ -22,7 +22,12 @@ def driver():
     if not settings.neo4j_uri or not settings.neo4j_password:
         return None
     if _driver is None:
-        _driver = GraphDatabase.driver(settings.neo4j_uri, auth=(settings.neo4j_user, settings.neo4j_password))
+        _driver = GraphDatabase.driver(
+            settings.neo4j_uri,
+            auth=(settings.neo4j_user, settings.neo4j_password),
+            connection_timeout=3.0,
+            max_connection_lifetime=300,
+        )
     return _driver
 
 

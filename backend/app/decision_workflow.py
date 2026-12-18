@@ -18,6 +18,8 @@ except Exception:
 
 import re
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 import httpx
 from typing import TypedDict, Any
 from langgraph.graph import StateGraph, END
@@ -27,7 +29,7 @@ from .config import settings
 from .db import SessionLocal
 from .models import ExecutiveProfileRecord, CommunicationSituation, Memory
 from .graph_memory import retrieve_related
-from .vector_memory import search_chunks
+from .vector_memory import search_chunks, search_chunks_with_meta
 
 # =====================================================================
 # Response Mode Configurations for Executive Decision Intelligence
@@ -96,6 +98,7 @@ class DecisionState(TypedDict, total=False):
     vector_memories: list[dict]
     is_pure_greeting: bool
     has_sufficient_evidence: bool
+    retrieval_metrics: dict[str, Any]
     response: str
 
 
@@ -133,18 +136,13 @@ def check_is_greeting(text: str) -> bool:
 
 
 def retrieve_node(state: DecisionState) -> DecisionState:
+    t_ret_start = time.perf_counter()
     client_id = state.get("client_id", 0)
     user_text = state.get("user_text", "").strip()
 
-    # 1. Similarity-Gated Hybrid Vector + Lexical Search (Threshold >= 0.28)
-    try:
-        vector_memories = search_chunks(client_id, user_text, limit=4, min_similarity=0.28)
-    except Exception as e:
-        print(f"Vector retrieval error: {e}")
-        vector_memories = []
-
-    # 2. Detect if input is a greeting/pleasantry AND has no specific document chunk match
-    if check_is_greeting(user_text) and not vector_memories:
+    # 1. Fast-path greeting detection BEFORE calling embedding API or scanning chunks
+    if check_is_greeting(user_text):
+        ret_ms = round((time.perf_counter() - t_ret_start) * 1000, 1)
         return {
             "is_pure_greeting": True,
             "has_sufficient_evidence": True,
@@ -152,103 +150,134 @@ def retrieve_node(state: DecisionState) -> DecisionState:
             "vector_memories": [],
             "profile_records": [],
             "situation_guidelines": [],
+            "retrieval_metrics": {
+                "fast_path": "greeting",
+                "retrieval_total_ms": ret_ms,
+                "vector_ms": 0.0,
+                "embedding_ms": 0.0,
+                "graph_ms": 0.0,
+                "sql_ms": 0.0,
+                "chunks_scanned": 0,
+                "embed_cache_hit": False,
+                "chunk_cache_hit": False,
+                "proxy_retry": False,
+                "neo4j_enabled": bool(settings.neo4j_uri),
+            },
         }
 
-    # 3. Neo4j Graph Retrieval
-    try:
-        graph_memories = retrieve_related(client_id, user_text)
-    except Exception as e:
-        print(f"Graph retrieval error: {e}")
-        graph_memories = []
-
-    # 4. PostgreSQL Relational Query: Verified Profile Records & Situations
-    profile_records: list[dict] = []
-    situation_guidelines: list[str] = []
-    query_tokens = [w.lower().strip(".,!?;:\"'") for w in user_text.split() if len(w) >= 4]
-
-    try:
-        db = SessionLocal()
-        try:
-            # Query verified profile records (principles, past decisions, projects, policies)
-            records = db.execute(
-                select(ExecutiveProfileRecord).where(
-                    ExecutiveProfileRecord.client_id == client_id,
-                    ExecutiveProfileRecord.verification_status.in_(["verified", "approved"])
-                )
-            ).scalars().all()
-
-            for r in records:
-                combined_text = f"{r.title} {r.payload}".lower()
-                if not query_tokens or any(token in combined_text for token in query_tokens):
-                    try:
-                        parsed_payload = json.loads(r.payload) if isinstance(r.payload, str) else r.payload
-                        details = parsed_payload.get("details", "") if isinstance(parsed_payload, dict) else str(parsed_payload)
-                    except Exception:
-                        details = str(r.payload)
-                    profile_records.append({
-                        "type": r.record_type,
-                        "title": r.title,
-                        "details": details
-                    })
-
-            # Query communication situations
-            situations = db.execute(
-                select(CommunicationSituation).where(
-                    CommunicationSituation.client_id == client_id,
-                    CommunicationSituation.enabled == True
-                )
-            ).scalars().all()
-
-            for sit in situations:
-                sit_text = f"{sit.name} {sit.trigger_description}".lower()
-                if any(token in sit_text for token in query_tokens):
-                    situation_guidelines.append(
-                        f"[{sit.name}] Tone: {sit.tone}. Guidance: {sit.response_guidelines}"
-                    )
-        finally:
-            db.close()
-    except Exception as e:
-        print(f"Relational retrieval error: {e}")
-
-    # 4b. Detect meta-queries about stored documents or records
     client = state.get("client")
     exec_name = client.executive_name if client else "the executive"
+    query_tokens = [w.lower().strip(".,!?;:\"'") for w in user_text.split() if len(w) >= 4]
     meta_phrases = [
         "how many document", "how much document", "what document", "how many record",
         "how much record", "what record", "documents right now", "record right now",
         "records right now", "record is there", "documents are there", "what is saved in db",
         "what is in the db", "what is stored", "list documents", "list records", "tell how many"
     ]
-    if any(phrase in user_text.lower() for phrase in meta_phrases):
+    is_meta_query = any(phrase in user_text.lower() for phrase in meta_phrases)
+
+    def _run_vector():
+        t0 = time.perf_counter()
         try:
-            db_meta = SessionLocal()
+            res, vmeta = search_chunks_with_meta(client_id, user_text, limit=4, min_similarity=0.28)
+            return res, vmeta, round((time.perf_counter() - t0) * 1000, 1)
+        except Exception as e:
+            print(f"Vector retrieval error: {e}")
+            return [], {}, round((time.perf_counter() - t0) * 1000, 1)
+
+    def _run_graph():
+        if not settings.neo4j_uri or not settings.neo4j_password:
+            return [], 0.0
+        t0 = time.perf_counter()
+        try:
+            res = retrieve_related(client_id, user_text)
+            return res, round((time.perf_counter() - t0) * 1000, 1)
+        except Exception as e:
+            print(f"Graph retrieval error: {e}")
+            return [], round((time.perf_counter() - t0) * 1000, 1)
+
+    def _run_sql():
+        t0 = time.perf_counter()
+        p_records: list[dict] = []
+        s_guidelines: list[str] = []
+        try:
+            db = SessionLocal()
             try:
-                from .models import KnowledgeChunk, Memory as DBMemory
-                c_chunks = db_meta.query(KnowledgeChunk).filter(KnowledgeChunk.client_id == client_id).all()
-                chunk_count = len(c_chunks)
-                sources = sorted(list(set(c.source_name for c in c_chunks if getattr(c, "source_name", None))))
-                c_mems = db_meta.query(DBMemory).filter(DBMemory.client_id == client_id).all()
-                mem_count = len(c_mems)
-                mem_titles = [m.title for m in c_mems]
-
-                sources_str = ", ".join(sources) if sources else "verified playbook files"
-                sample_titles = ", ".join(mem_titles[:4]) if mem_titles else "core policies"
-
-                profile_records.append({
-                    "type": "database_summary",
-                    "title": f"Verified Database Records for {exec_name}",
-                    "details": (
-                        f"{exec_name}'s database currently stores {chunk_count} verified knowledge document chunks "
-                        f"from {sources_str}, and {mem_count} approved operational memories "
-                        f"including {sample_titles}."
+                records = db.execute(
+                    select(ExecutiveProfileRecord).where(
+                        ExecutiveProfileRecord.client_id == client_id,
+                        ExecutiveProfileRecord.verification_status.in_(["verified", "approved"])
                     )
-                })
-            finally:
-                db_meta.close()
-        except Exception as meta_err:
-            print(f"Meta retrieval error: {meta_err}")
+                ).scalars().all()
 
-    # 5. Check if query matches fundamental executive profile fields
+                for r in records:
+                    combined_text = f"{r.title} {r.payload}".lower()
+                    if not query_tokens or any(token in combined_text for token in query_tokens):
+                        try:
+                            parsed_payload = json.loads(r.payload) if isinstance(r.payload, str) else r.payload
+                            details = parsed_payload.get("details", "") if isinstance(parsed_payload, dict) else str(parsed_payload)
+                        except Exception:
+                            details = str(r.payload)
+                        p_records.append({
+                            "type": r.record_type,
+                            "title": r.title,
+                            "details": str(details)[:800]
+                        })
+                        if len(p_records) >= settings.max_prompt_records:
+                            break
+
+                situations = db.execute(
+                    select(CommunicationSituation).where(
+                        CommunicationSituation.client_id == client_id,
+                        CommunicationSituation.enabled == True
+                    )
+                ).scalars().all()
+
+                for sit in situations:
+                    sit_text = f"{sit.name} {sit.trigger_description}".lower()
+                    if any(token in sit_text for token in query_tokens):
+                        s_guidelines.append(
+                            f"[{sit.name}] Tone: {sit.tone}. Guidance: {sit.response_guidelines}"
+                        )
+
+                if is_meta_query:
+                    from .models import KnowledgeChunk, Memory as DBMemory
+                    c_chunks = db.query(KnowledgeChunk.source_name).filter(KnowledgeChunk.client_id == client_id).all()
+                    chunk_count = len(c_chunks)
+                    sources = sorted(list(set(c[0] for c in c_chunks if c[0])))
+                    c_mems = db.query(DBMemory.title).filter(DBMemory.client_id == client_id).all()
+                    mem_count = len(c_mems)
+                    mem_titles = [m[0] for m in c_mems]
+
+                    sources_str = ", ".join(sources) if sources else "verified playbook files"
+                    sample_titles = ", ".join(mem_titles[:4]) if mem_titles else "core policies"
+
+                    p_records.append({
+                        "type": "database_summary",
+                        "title": f"Verified Database Records for {exec_name}",
+                        "details": (
+                            f"{exec_name}'s database currently stores {chunk_count} verified knowledge document chunks "
+                            f"from {sources_str}, and {mem_count} approved operational memories "
+                            f"including {sample_titles}."
+                        )
+                    })
+            finally:
+                db.close()
+        except Exception as e:
+            print(f"Relational retrieval error: {e}")
+        return p_records, s_guidelines, round((time.perf_counter() - t0) * 1000, 1)
+
+    # 2. Execute Vector, Graph, and SQL queries in parallel
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_vec = pool.submit(_run_vector)
+        f_graph = pool.submit(_run_graph)
+        f_sql = pool.submit(_run_sql)
+
+        vector_memories, vector_meta, vector_ms = f_vec.result()
+        graph_memories, graph_ms = f_graph.result()
+        profile_records, situation_guidelines, sql_ms = f_sql.result()
+
+    # 3. Check if query matches fundamental executive profile fields
     profile = state.get("profile")
     profile_relevant = False
     if profile:
@@ -256,7 +285,7 @@ def retrieve_node(state: DecisionState) -> DecisionState:
         if any(token in profile_content for token in query_tokens if len(token) >= 5):
             profile_relevant = True
 
-    # 5b. Check verified memories
+    # 4. Check verified memories
     memory_items = state.get("memories", [])
     memory_matches = False
     if memory_items and query_tokens:
@@ -266,8 +295,9 @@ def retrieve_node(state: DecisionState) -> DecisionState:
                 memory_matches = True
                 break
 
-    # 6. Evaluate Evidence Gate
+    # 5. Evaluate Evidence Gate
     has_evidence = bool(vector_memories or graph_memories or profile_records or profile_relevant or memory_matches)
+    retrieval_total_ms = round((time.perf_counter() - t_ret_start) * 1000, 1)
 
     return {
         "is_pure_greeting": False,
@@ -276,6 +306,22 @@ def retrieve_node(state: DecisionState) -> DecisionState:
         "profile_records": profile_records,
         "situation_guidelines": situation_guidelines,
         "has_sufficient_evidence": has_evidence,
+        "retrieval_metrics": {
+            "fast_path": None if has_evidence else "insufficient_evidence",
+            "retrieval_total_ms": retrieval_total_ms,
+            "vector_ms": vector_ms,
+            "embedding_ms": vector_meta.get("embedding_ms", 0.0),
+            "db_check_ms": vector_meta.get("db_check_ms", 0.0),
+            "db_load_ms": vector_meta.get("db_load_ms", 0.0),
+            "scoring_ms": vector_meta.get("scoring_ms", 0.0),
+            "chunks_scanned": vector_meta.get("chunks_scanned", 0),
+            "embed_cache_hit": vector_meta.get("embed_cache_hit", False),
+            "chunk_cache_hit": vector_meta.get("chunk_cache_hit", False),
+            "proxy_retry": vector_meta.get("proxy_retry", False),
+            "graph_ms": graph_ms,
+            "sql_ms": sql_ms,
+            "neo4j_enabled": bool(settings.neo4j_uri and settings.neo4j_password),
+        },
     }
 
 
@@ -339,10 +385,10 @@ def reason_node(state: DecisionState) -> DecisionState:
     graph_items = state.get("graph_memories", [])
     graph_text = "\n".join(graph_items) if graph_items else "None."
 
-    memory_items = state.get("memories", [])
+    memory_items = state.get("memories", [])[: settings.max_prompt_memories]
     if memory_items:
         memory_text = "\n".join(
-            f"- [{m.category}] {m.title}: {m.content}" for m in memory_items
+            f"- [{m.category}] {m.title}: {(m.content or '')[:600]}" for m in memory_items
         )
     else:
         memory_text = "None."
@@ -489,13 +535,14 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
                 except Exception as fb_err:
                     raw_text = f"System Error: AI model request failed: {fb_err}"
 
-    if not raw_text.strip():
+    if not raw_text.strip() and is_reasoning_model:
         # Fallback if reasoning model depleted tokens
         try:
             retry_res = llm.chat.completions.create(
                 model=settings.llm_model,
                 messages=messages,
-                max_completion_tokens=1200
+                max_completion_tokens=1200,
+                reasoning_effort="low",
             )
             raw_text = retry_res.choices[0].message.content or ""
         except Exception:

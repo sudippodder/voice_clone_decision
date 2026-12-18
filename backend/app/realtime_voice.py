@@ -4,6 +4,7 @@ import inspect
 import io
 import json
 import re
+import time
 from typing import AsyncGenerator, Callable, Any
 import httpx
 import websockets
@@ -13,6 +14,7 @@ from openai import OpenAI, AsyncOpenAI
 from .config import settings
 from .db import SessionLocal
 from .models import Client, Conversation, Message, Memory, ExecutiveProfile
+from .security import verify_admin_key, check_rate_limit, check_daily_spend_budget
 from .decision_workflow import (
     retrieve_node,
     greeting_node,
@@ -25,6 +27,111 @@ from .services import transcribe_audio, synthesize_voice
 from .storage import save_audio_file, save_pcm_as_wav, update_conversation_metadata
 from .token_tracking import calculate_cost
 
+_ASYNC_LLM_CLIENT: AsyncOpenAI | None = None
+_ASYNC_LLM_CLIENT_DIRECT: AsyncOpenAI | None = None
+_FORCE_DIRECT_LLM_HTTP: bool = False
+
+
+def _get_async_llm_client(direct: bool = False) -> AsyncOpenAI:
+    global _ASYNC_LLM_CLIENT, _ASYNC_LLM_CLIENT_DIRECT
+    if direct:
+        if _ASYNC_LLM_CLIENT_DIRECT is None:
+            _ASYNC_LLM_CLIENT_DIRECT = AsyncOpenAI(
+                api_key=settings.openai_api_key,
+                base_url=settings.openai_base_url,
+                http_client=httpx.AsyncClient(trust_env=False, timeout=60.0),
+            )
+        return _ASYNC_LLM_CLIENT_DIRECT
+    if _ASYNC_LLM_CLIENT is None:
+        _ASYNC_LLM_CLIENT = AsyncOpenAI(
+            api_key=settings.openai_api_key,
+            base_url=settings.openai_base_url,
+            http_client=httpx.AsyncClient(timeout=60.0),
+        )
+    return _ASYNC_LLM_CLIENT
+
+
+def analyze_latency_reasons(perf: dict[str, Any], prompt_tokens: int = 0) -> dict[str, Any]:
+    """Builds a human-readable diagnostic summary explaining how long fetching took and why."""
+    stt_ms = float(perf.get("stt_ms", 0) or 0)
+    db_load_ms = float(perf.get("db_load_ms", 0) or 0)
+    retrieval_ms = float(perf.get("retrieval_total_ms", 0) or 0)
+    embedding_ms = float(perf.get("embedding_ms", 0) or 0)
+    vector_db_ms = float(perf.get("vector_db_load_ms", 0) or 0) + float(perf.get("vector_scoring_ms", 0) or 0)
+    graph_ms = float(perf.get("graph_ms", 0) or 0)
+    sql_ms = float(perf.get("sql_ms", 0) or 0)
+    llm_ttft_ms = float(perf.get("llm_ttft_ms", 0) or 0)
+    llm_total_ms = float(perf.get("llm_total_ms", 0) or 0)
+    tts_first_ms = float(perf.get("tts_first_audio_ms", 0) or 0)
+    first_result_ms = float(perf.get("first_result_ms", 0) or 0)
+    total_turn_ms = float(perf.get("total_turn_ms", 0) or 0)
+    total_fetch_ms = round(stt_ms + first_result_ms, 1)
+
+    reasons: list[str] = []
+    if perf.get("proxy_retry"):
+        reasons.append("Network proxy connection failed and fell back to direct HTTP connection.")
+    if stt_ms >= 800:
+        reasons.append(f"Audio transcription (OpenAI Whisper) took {round(stt_ms)}ms to convert speech to text.")
+    if embedding_ms >= 600:
+        reasons.append(f"OpenAI Embeddings API took {round(embedding_ms)}ms to vectorize your query.")
+    if vector_db_ms >= 250:
+        chunks = perf.get("chunks_scanned", 0)
+        reasons.append(f"Knowledge vector scan took {round(vector_db_ms)}ms across {chunks} stored chunks.")
+    if graph_ms >= 400:
+        reasons.append(f"Neo4j Knowledge Graph query took {round(graph_ms)}ms.")
+    if sql_ms >= 250:
+        reasons.append(f"PostgreSQL relational record lookup took {round(sql_ms)}ms.")
+    if db_load_ms >= 250:
+        reasons.append(f"Loading conversation history & saving turn in PostgreSQL took {round(db_load_ms)}ms.")
+    if llm_ttft_ms >= 1000:
+        tok_note = f" ({prompt_tokens:,} prompt tokens)" if prompt_tokens > 0 else ""
+        reasons.append(f"AI model ({perf.get('model', settings.llm_model)}) took {round(llm_ttft_ms)}ms to generate the first words{tok_note}.")
+    if tts_first_ms >= 800:
+        reasons.append(f"ElevenLabs voice synthesis took {round(tts_first_ms)}ms to return first audio.")
+
+    stages = {
+        "Speech-to-Text (Whisper)": stt_ms,
+        "Query Embedding API": embedding_ms,
+        "Knowledge Base Scan": vector_db_ms,
+        "Graph DB (Neo4j)": graph_ms,
+        "SQL Records Lookup": sql_ms + db_load_ms,
+        "AI Model First Token": llm_ttft_ms,
+        "Voice Synthesis (TTS)": tts_first_ms,
+    }
+    bottleneck_stage = max(stages.items(), key=lambda kv: kv[1])[0] if any(stages.values()) else "None"
+    max_stage_ms = max(stages.values()) if stages else 0.0
+
+    is_slow = bool(total_fetch_ms >= 2000 or max_stage_ms >= 1200 or perf.get("proxy_retry"))
+    if not reasons:
+        if is_slow:
+            reasons.append(f"Combined network/API round-trips totaled {round(total_fetch_ms)}ms (slowest step: {bottleneck_stage}).")
+        else:
+            fast_note = " (cache hit)" if perf.get("embed_cache_hit") or perf.get("chunk_cache_hit") else ""
+            reasons.append(f"Fast fetch{fast_note}: Database search took {round(retrieval_ms)}ms and AI started responding in {round(total_fetch_ms)}ms.")
+
+    return {
+        "stt_ms": round(stt_ms, 1),
+        "db_load_ms": round(db_load_ms, 1),
+        "retrieval_total_ms": round(retrieval_ms, 1),
+        "embedding_ms": round(embedding_ms, 1),
+        "vector_db_ms": round(vector_db_ms, 1),
+        "graph_ms": round(graph_ms, 1),
+        "sql_ms": round(sql_ms, 1),
+        "llm_ttft_ms": round(llm_ttft_ms, 1),
+        "llm_total_ms": round(llm_total_ms, 1),
+        "tts_first_audio_ms": round(tts_first_ms, 1),
+        "first_result_ms": round(first_result_ms, 1),
+        "total_fetch_ms": round(total_fetch_ms, 1),
+        "total_turn_ms": round(total_turn_ms, 1),
+        "chunks_scanned": perf.get("chunks_scanned", 0),
+        "embed_cache_hit": bool(perf.get("embed_cache_hit", False)),
+        "chunk_cache_hit": bool(perf.get("chunk_cache_hit", False)),
+        "fast_path": perf.get("fast_path"),
+        "is_slow": is_slow,
+        "bottleneck_stage": bottleneck_stage,
+        "reasons": reasons,
+    }
+
 
 async def stream_decision_clauses(
     client_id: int,
@@ -34,6 +141,8 @@ async def stream_decision_clauses(
     history: list,
     user_text: str,
     usage_tracker: dict[str, Any] | None = None,
+    perf_tracker: dict[str, Any] | None = None,
+    on_retrieval_done: Callable[[dict[str, Any]], Any] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Asynchronously streams decision sentences strictly grounded in client database evidence.
     Yields full sentences/clauses as soon as they are generated to enable sub-second voice synthesis.
@@ -50,6 +159,29 @@ async def stream_decision_clauses(
     # Step 1: Database retrieval & evidence evaluation (runs in worker thread so event loop remains responsive)
     retrieved = await asyncio.to_thread(retrieve_node, state)
     state.update(retrieved)
+    rmeta = retrieved.get("retrieval_metrics") or {}
+    if perf_tracker is not None:
+        perf_tracker.update({
+            "retrieval_total_ms": rmeta.get("retrieval_total_ms", 0.0),
+            "embedding_ms": rmeta.get("embedding_ms", 0.0),
+            "vector_ms": rmeta.get("vector_ms", 0.0),
+            "vector_db_load_ms": rmeta.get("db_load_ms", 0.0),
+            "vector_scoring_ms": rmeta.get("scoring_ms", 0.0),
+            "graph_ms": rmeta.get("graph_ms", 0.0),
+            "sql_ms": rmeta.get("sql_ms", 0.0),
+            "chunks_scanned": rmeta.get("chunks_scanned", 0),
+            "embed_cache_hit": rmeta.get("embed_cache_hit", False),
+            "chunk_cache_hit": rmeta.get("chunk_cache_hit", False),
+            "proxy_retry": rmeta.get("proxy_retry", False),
+            "fast_path": rmeta.get("fast_path"),
+        })
+    if on_retrieval_done is not None:
+        try:
+            maybe_coro = on_retrieval_done(rmeta)
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+        except Exception:
+            pass
 
     # Fast-path 1: Pure greeting
     if state.get("is_pure_greeting", False):
@@ -109,10 +241,10 @@ async def stream_decision_clauses(
     graph_items = state.get("graph_memories", [])
     graph_text = "\n".join(graph_items) if graph_items else "None."
 
-    memory_items = state.get("memories", [])
+    memory_items = state.get("memories", [])[: settings.max_prompt_memories]
     if memory_items:
         memory_text = "\n".join(
-            f"- [{m.category}] {m.title}: {m.content}" for m in memory_items
+            f"- [{m.category}] {m.title}: {(m.content or '')[:600]}" for m in memory_items
         )
     else:
         memory_text = "None."
@@ -185,11 +317,12 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
 {situation_text}
 """
 
+    global _FORCE_DIRECT_LLM_HTTP
     if not settings.openai_api_key:
         yield f"System error: OPENAI_API_KEY is not configured for {client.executive_name}."
         return
 
-    llm = AsyncOpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
+    llm = _get_async_llm_client(direct=_FORCE_DIRECT_LLM_HTTP)
     messages = [{"role": "system", "content": system_prompt}]
 
     for item in history[-6:]:
@@ -226,6 +359,7 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
         call_kwargs["max_tokens"] = effective_max_tokens
         call_kwargs["temperature"] = 0.1
 
+    t_llm_start = time.perf_counter()
     try:
         response_stream = await llm.chat.completions.create(**call_kwargs)
     except Exception as e:
@@ -240,15 +374,14 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
             print(f"[LLM Quota Error] {clean_err}")
             yield clean_err
             return
-        elif "connect" in err_str:
+        elif "connect" in err_str and not _FORCE_DIRECT_LLM_HTTP:
             # Fallback in case of dead environment proxy
+            if perf_tracker is not None:
+                perf_tracker["proxy_retry"] = True
             try:
-                direct_llm = AsyncOpenAI(
-                    api_key=settings.openai_api_key,
-                    base_url=settings.openai_base_url,
-                    http_client=httpx.AsyncClient(trust_env=False, timeout=60.0)
-                )
+                direct_llm = _get_async_llm_client(direct=True)
                 response_stream = await direct_llm.chat.completions.create(**call_kwargs)
+                _FORCE_DIRECT_LLM_HTTP = True
             except Exception as direct_err:
                 clean_err = f"System Error: Could not connect to AI service at {settings.openai_base_url}."
                 print(f"[LLM Connection Error] {direct_err}")
@@ -277,6 +410,7 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
     # Accumulate tokens and yield completed sentences/clauses as soon as ready
     buffer = ""
     is_first_sentence = True
+    got_first_delta = False
 
     async for chunk in response_stream:
         # Check for usage info (OpenAI emits usage on the final chunk when include_usage=True)
@@ -295,6 +429,11 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
         delta = chunk.choices[0].delta.content or ""
         if not delta:
             continue
+        if not got_first_delta:
+            got_first_delta = True
+            if perf_tracker is not None:
+                perf_tracker["llm_ttft_ms"] = round((time.perf_counter() - t_llm_start) * 1000, 1)
+                perf_tracker["model"] = settings.llm_model
         buffer += delta
 
         # Check for natural sentence or grammatical clause boundaries:
@@ -317,6 +456,11 @@ APPROVED DATABASE EVIDENCE (SOURCE OF TRUTH)
         clause = sanitize_response_node({"response": buffer.strip()})["response"]
         if clause:
             yield clause
+
+    if perf_tracker is not None:
+        perf_tracker["llm_total_ms"] = round((time.perf_counter() - t_llm_start) * 1000, 1)
+        if not got_first_delta:
+            perf_tracker["llm_ttft_ms"] = perf_tracker["llm_total_ms"]
 
     # If usage was not returned by stream, compute safe approximation
     if usage_tracker is not None and usage_tracker.get("total_tokens", 0) == 0:
@@ -409,8 +553,19 @@ async def stream_elevenlabs_tts(
 
 async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
     """Main WebSocket handler for real-time voice sessions."""
+    admin_key = websocket.query_params.get("admin_key") or websocket.headers.get("x-admin-key")
+    if not verify_admin_key(admin_key):
+        print(f"[WebSocket] Rejected unauthorized connection for client_id={client_id}")
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
+    client_ip = (
+        websocket.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (websocket.client.host if websocket.client else "unknown")
+    )
+
     await websocket.accept()
-    print(f"[WebSocket] Accepted connection for client_id={client_id}")
+    print(f"[WebSocket] Accepted connection for client_id={client_id} from {client_ip}")
 
     db = SessionLocal()
     executive_name = f"Executive #{client_id}"
@@ -475,10 +630,23 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
         conv_id: int | None,
         user_audio_bytes: bytes | None = None,
         user_audio_ext: str = "webm",
+        stt_ms: float = 0.0,
     ):
         nonlocal current_conversation_id
+        t_turn_start = time.perf_counter()
         session_db = SessionLocal()
         try:
+            budget_ok, today_spend = check_daily_spend_budget(session_db)
+            if not budget_ok:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": (
+                        f"Daily AI spend safeguard reached (${today_spend:.2f} / "
+                        f"${settings.max_daily_ai_spend_usd:.2f}). Adjust MAX_DAILY_AI_SPEND_USD to resume."
+                    ),
+                })
+                return
+
             client_obj = session_db.get(Client, client_id)
             if not client_obj:
                 await websocket.send_json({"type": "error", "message": "Client not found in database."})
@@ -515,13 +683,21 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                 user_msg.audio_mime = f"audio/{user_audio_ext}"
                 session_db.commit()
 
-            # Load history excluding current message while session is open
-            previous = session_db.query(Message).filter(
+            # Load recent history window (only last 8 turns needed for prompt context)
+            previous_desc = session_db.query(Message).filter(
                 Message.conversation_id == conversation.id,
                 Message.id != user_msg.id
-            ).order_by(Message.id.asc()).all()
+            ).order_by(Message.id.desc()).limit(8).all()
+            previous = list(reversed(previous_desc))
             history_list = [{"role": m.role, "text": m.text} for m in previous]
-            memories_list = session_db.query(Memory).filter(Memory.client_id == client_id).all()
+            memories_list = (
+                session_db.query(Memory)
+                .filter(Memory.client_id == client_id)
+                .order_by(Memory.id.desc())
+                .limit(settings.max_prompt_memories)
+                .all()
+            )
+            db_load_ms = round((time.perf_counter() - t_turn_start) * 1000, 1)
 
             # Notify client of thinking state
             await websocket.send_json({
@@ -541,13 +717,55 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                 "model": settings.llm_model,
                 "cost_usd": 0.0,
             }
+            perf_tracker: dict[str, Any] = {
+                "stt_ms": stt_ms,
+                "db_load_ms": db_load_ms,
+                "retrieval_total_ms": 0.0,
+                "embedding_ms": 0.0,
+                "vector_db_load_ms": 0.0,
+                "vector_scoring_ms": 0.0,
+                "graph_ms": 0.0,
+                "sql_ms": 0.0,
+                "llm_ttft_ms": 0.0,
+                "llm_total_ms": 0.0,
+                "tts_first_audio_ms": 0.0,
+                "first_result_ms": 0.0,
+                "total_turn_ms": 0.0,
+                "model": settings.llm_model,
+            }
+            first_clause_sent_at: float | None = None
+            first_audio_received = False
+
+            async def on_retrieval_done(rmeta: dict[str, Any]):
+                await websocket.send_json({
+                    "type": "retrieval_status",
+                    "conversation_id": current_conversation_id,
+                    "retrieval_total_ms": rmeta.get("retrieval_total_ms", 0.0),
+                    "embedding_ms": rmeta.get("embedding_ms", 0.0),
+                    "chunks_scanned": rmeta.get("chunks_scanned", 0),
+                    "embed_cache_hit": bool(rmeta.get("embed_cache_hit", False)),
+                    "chunk_cache_hit": bool(rmeta.get("chunk_cache_hit", False)),
+                    "fast_path": rmeta.get("fast_path"),
+                })
 
             async def generate_clauses_task():
+                nonlocal first_clause_sent_at
                 try:
                     async for clause in stream_decision_clauses(
-                        client_id, client_obj, profile_obj, memories_list, history_list, user_query, usage_tracker=usage_tracker
+                        client_id,
+                        client_obj,
+                        profile_obj,
+                        memories_list,
+                        history_list,
+                        user_query,
+                        usage_tracker=usage_tracker,
+                        perf_tracker=perf_tracker,
+                        on_retrieval_done=on_retrieval_done,
                     ):
                         if clause:
+                            if first_clause_sent_at is None:
+                                first_clause_sent_at = time.perf_counter()
+                                perf_tracker["first_result_ms"] = round((first_clause_sent_at - t_turn_start) * 1000, 1)
                             accumulated_clauses.append(clause)
                             await websocket.send_json({
                                 "type": "agent_text_chunk",
@@ -564,6 +782,9 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                         err_msg = "System Error: AI account quota or credit limit exhausted. Please check your billing dashboard."
                     else:
                         err_msg = f"System Error: AI model stream failed: {clean_err[:120]}"
+                    if first_clause_sent_at is None:
+                        first_clause_sent_at = time.perf_counter()
+                        perf_tracker["first_result_ms"] = round((first_clause_sent_at - t_turn_start) * 1000, 1)
                     accumulated_clauses.append(err_msg)
                     await websocket.send_json({
                         "type": "agent_text_chunk",
@@ -582,6 +803,11 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                     yield item
 
             async def audio_chunk_consumer(audio_b64: str, mime: str, sample_rate: int):
+                nonlocal first_audio_received
+                if not first_audio_received:
+                    first_audio_received = True
+                    ref_t = first_clause_sent_at if first_clause_sent_at is not None else t_turn_start
+                    perf_tracker["tts_first_audio_ms"] = round((time.perf_counter() - ref_t) * 1000, 1)
                 if mime == "audio/pcm":
                     try:
                         collected_pcm_chunks.append(base64.b64decode(audio_b64))
@@ -709,12 +935,29 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                 channel="voice_realtime",
             )
 
+            perf_tracker["total_turn_ms"] = round((time.perf_counter() - t_turn_start) * 1000, 1)
+            if perf_tracker.get("first_result_ms", 0) == 0:
+                perf_tracker["first_result_ms"] = perf_tracker["total_turn_ms"]
+            latency_report = analyze_latency_reasons(
+                perf_tracker,
+                prompt_tokens=usage_tracker.get("prompt_tokens", 0),
+            )
+            print(
+                f"[Perf] Client={client_id} Conv={current_conversation_id} | "
+                f"Fetch={latency_report['total_fetch_ms']}ms (STT={latency_report['stt_ms']}ms "
+                f"Retrieval={latency_report['retrieval_total_ms']}ms [Embed={latency_report['embedding_ms']}ms "
+                f"VecDB={latency_report['vector_db_ms']}ms Graph={latency_report['graph_ms']}ms SQL={latency_report['sql_ms']}ms] "
+                f"LLM_TTFT={latency_report['llm_ttft_ms']}ms TTS_First={latency_report['tts_first_audio_ms']}ms) | "
+                f"Slow={latency_report['is_slow']} Bottleneck={latency_report['bottleneck_stage']}"
+            )
+
             await websocket.send_json({
                 "type": "agent_turn_finished",
                 "full_response": final_response_text,
                 "conversation_id": current_conversation_id,
                 "assistant_audio_url": assistant_audio_url,
                 "user_audio_url": user_msg.audio_url if "user_msg" in locals() else None,
+                "latency_metrics": latency_report,
                 "token_usage": {
                     "prompt_tokens": usage_tracker.get("prompt_tokens", 0),
                     "completion_tokens": usage_tracker.get("completion_tokens", 0),
@@ -762,16 +1005,31 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
             # Case 2: Real-time user transcription (from browser STT or fast client)
             elif msg_type == "user_transcription":
                 user_text = data.get("text", "").strip()
+                if not user_text:
+                    continue
+                if len(user_text) > settings.max_query_chars:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": f"Query exceeds maximum length ({settings.max_query_chars} characters).",
+                    })
+                    continue
+                if not check_rate_limit(f"ws_turn:{client_ip}", settings.max_turns_per_minute, 60):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Rate limit exceeded. Please wait before sending more requests.",
+                    })
+                    continue
                 conv_id = data.get("conversation_id", current_conversation_id)
                 audio_b64 = data.get("audio_base64")
                 user_audio_bytes = None
                 user_audio_ext = "webm"
                 if audio_b64:
                     try:
-                        user_audio_bytes = base64.b64decode(audio_b64)
-                        filename = data.get("filename", "voice.webm")
-                        if "wav" in filename:
-                            user_audio_ext = "wav"
+                        if len(audio_b64) <= (settings.max_audio_upload_bytes * 4 // 3 + 1024):
+                            user_audio_bytes = base64.b64decode(audio_b64)
+                            filename = data.get("filename", "voice.webm")
+                            if "wav" in filename:
+                                user_audio_ext = "wav"
                     except Exception:
                         pass
                 if user_text:
@@ -799,6 +1057,35 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                     })
                     continue
 
+                if len(audio_b64) > (settings.max_audio_upload_bytes * 4 // 3 + 1024):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Audio recording exceeds maximum allowed size (10 MB).",
+                    })
+                    continue
+
+                if not check_rate_limit(f"ws_turn:{client_ip}", settings.max_turns_per_minute, 60):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Rate limit exceeded. Please wait before sending more requests.",
+                    })
+                    continue
+
+                budget_db = SessionLocal()
+                try:
+                    budget_ok, today_spend = check_daily_spend_budget(budget_db)
+                finally:
+                    budget_db.close()
+                if not budget_ok:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": (
+                            f"Daily AI spend safeguard reached (${today_spend:.2f} / "
+                            f"${settings.max_daily_ai_spend_usd:.2f}). Adjust MAX_DAILY_AI_SPEND_USD to resume."
+                        ),
+                    })
+                    continue
+
                 raw_audio = base64.b64decode(audio_b64)
                 if len(raw_audio) < 1000:
                     await websocket.send_json({
@@ -806,9 +1093,22 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                         "message": "Audio recording was too short or silent. Please speak clearly for at least 1-2 seconds.",
                     })
                     continue
+                if len(raw_audio) > settings.max_audio_upload_bytes:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Audio recording exceeds maximum allowed size (10 MB).",
+                    })
+                    continue
 
                 try:
+                    await websocket.send_json({
+                        "type": "agent_thinking",
+                        "conversation_id": conv_id,
+                        "stage": "Transcribing your speech with Whisper…",
+                    })
+                    t_stt_start = time.perf_counter()
                     transcript = await asyncio.to_thread(transcribe_audio, raw_audio, filename, executive_name)
+                    stt_ms = round((time.perf_counter() - t_stt_start) * 1000, 1)
                     if not transcript or not transcript.strip():
                         await websocket.send_json({
                             "type": "error",
@@ -829,6 +1129,7 @@ async def handle_realtime_voice_websocket(websocket: WebSocket, client_id: int):
                             conv_id=conv_id,
                             user_audio_bytes=raw_audio,
                             user_audio_ext="webm" if "webm" in filename else "wav",
+                            stt_ms=stt_ms,
                         )
                     )
                 except Exception as stt_err:

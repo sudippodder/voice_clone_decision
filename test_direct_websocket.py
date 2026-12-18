@@ -14,8 +14,10 @@ Usage:
 
 import asyncio
 import json
+import os
 import sys
 import time
+from urllib.parse import urlencode
 
 try:
     import websockets
@@ -166,5 +168,9 @@ async def run_test(url: str):
 
 if __name__ == "__main__":
     target = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_URL
+    admin_key = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("ADMIN_API_KEY", "")
+    if admin_key and "admin_key=" not in target:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}{urlencode({'admin_key': admin_key})}"
     success = asyncio.run(run_test(target))
     sys.exit(0 if success else 1)

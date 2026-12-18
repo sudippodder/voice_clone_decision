@@ -368,14 +368,14 @@ export default function GlobalTokensPage() {
             <div className="p-3 rounded-lg bg-[#111728] border border-slate-800">
               <span className="text-violet-400 block font-bold mb-1">Test Key Connection:</span>
               <code className="text-slate-300 select-all block bg-black/40 p-1.5 rounded text-[10px]">
-                curl -s -H &quot;X-Admin-Key: change-this-admin-key&quot; http://localhost:3855/api/tokens/test-key | jq .
+                curl -s -H &quot;X-Admin-Key: &lt;YOUR_ADMIN_API_KEY&gt;&quot; http://localhost:3855/api/tokens/test-key | jq .
               </code>
             </div>
 
             <div className="p-3 rounded-lg bg-[#111728] border border-slate-800">
               <span className="text-violet-400 block font-bold mb-1">Global Usage Summary:</span>
               <code className="text-slate-300 select-all block bg-black/40 p-1.5 rounded text-[10px]">
-                curl -s -H &quot;X-Admin-Key: change-this-admin-key&quot; http://localhost:3855/api/tokens/usage | jq .
+                curl -s -H &quot;X-Admin-Key: &lt;YOUR_ADMIN_API_KEY&gt;&quot; http://localhost:3855/api/tokens/usage | jq .
               </code>
             </div>
 

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { getApiUrl, getWsUrl, getAdminKey } from '../utils/api';
+import { getApiUrl, getWsUrl, getAdminKey, withAdminKeyQuery } from '../utils/api';
 
 export type GatewayStatus = {
   state: 'checking' | 'healthy' | 'warning' | 'error';
@@ -123,7 +123,7 @@ export function ClientList({
 
     // Probe WebSocket upgrade (validates IIS ARR reverse proxy tunnel)
     try {
-      const probeWs = new WebSocket(`${wsUrl}/api/clients/1/voice/realtime`);
+      const probeWs = new WebSocket(withAdminKeyQuery(`${wsUrl}/api/clients/1/voice/realtime`));
       let wsResolved = false;
 
       const wsTimer = setTimeout(() => {

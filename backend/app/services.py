@@ -8,7 +8,32 @@ from openai import OpenAI
 from .config import settings
 
 
+_STT_CLIENT: OpenAI | None = None
+_STT_CLIENT_DIRECT: OpenAI | None = None
+_FORCE_DIRECT_STT_HTTP: bool = False
+
+
+def _get_stt_client(direct: bool = False) -> OpenAI:
+    global _STT_CLIENT, _STT_CLIENT_DIRECT
+    if direct:
+        if _STT_CLIENT_DIRECT is None:
+            _STT_CLIENT_DIRECT = OpenAI(
+                api_key=settings.openai_api_key,
+                base_url=settings.openai_base_url,
+                http_client=httpx.Client(trust_env=False, timeout=60.0),
+            )
+        return _STT_CLIENT_DIRECT
+    if _STT_CLIENT is None:
+        _STT_CLIENT = OpenAI(
+            api_key=settings.openai_api_key,
+            base_url=settings.openai_base_url,
+            http_client=httpx.Client(timeout=60.0),
+        )
+    return _STT_CLIENT
+
+
 def transcribe_audio(audio: bytes, filename: str = "audio.webm", client_name: str = "") -> str:
+    global _FORCE_DIRECT_STT_HTTP
     if not audio or len(audio) < 1000:
         return ""
     if not settings.openai_api_key:
@@ -17,16 +42,16 @@ def transcribe_audio(audio: bytes, filename: str = "audio.webm", client_name: st
     f.name = filename
     exec_prompt = f"Executive voice agent for Shaun, Koushik, {client_name}. Virtual Employee, hiring funnel triad, trial, interview, playbook."
     try:
-        client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
+        client = _get_stt_client(direct=_FORCE_DIRECT_STT_HTTP)
         result = client.audio.transcriptions.create(model="whisper-1", file=f, prompt=exec_prompt)
         return result.text or ""
     except Exception as err:
-        if "connect" in str(err).lower():
+        if "connect" in str(err).lower() and not _FORCE_DIRECT_STT_HTTP:
             # Fallback bypassing dead environment proxy
             f.seek(0)
-            direct_http = httpx.Client(trust_env=False, timeout=60.0)
-            direct_client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url, http_client=direct_http)
+            direct_client = _get_stt_client(direct=True)
             result = direct_client.audio.transcriptions.create(model="whisper-1", file=f, prompt=exec_prompt)
+            _FORCE_DIRECT_STT_HTTP = True
             return result.text or ""
         raise
 

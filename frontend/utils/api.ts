@@ -42,14 +42,50 @@ export function getWsUrl(): string {
   return httpUrl.replace(/^http/, 'ws');
 }
 
+const ADMIN_STORAGE_KEY = 'EXECUTIVE_ADMIN_KEY';
+
 export function getAdminKey(): string {
   if (typeof window !== 'undefined') {
     try {
-      const stored = localStorage.getItem('EXECUTIVE_ADMIN_KEY');
-      if (stored) return stored;
+      const localKey = localStorage.getItem(ADMIN_STORAGE_KEY);
+      if (localKey) return localKey;
+      const sessionKey = sessionStorage.getItem(ADMIN_STORAGE_KEY);
+      if (sessionKey) return sessionKey;
     } catch {
-      // ignore
+      // ignore storage errors
     }
   }
-  return process.env.NEXT_PUBLIC_ADMIN_API_KEY || 'change-this-admin-key';
+  return process.env.NEXT_PUBLIC_ADMIN_API_KEY || '';
+}
+
+export function setAdminKey(key: string, remember = true): void {
+  if (typeof window === 'undefined' || !key) return;
+  try {
+    localStorage.removeItem(ADMIN_STORAGE_KEY);
+    sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+    if (remember) {
+      localStorage.setItem(ADMIN_STORAGE_KEY, key);
+    } else {
+      sessionStorage.setItem(ADMIN_STORAGE_KEY, key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAdminKey(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(ADMIN_STORAGE_KEY);
+    sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function withAdminKeyQuery(url: string): string {
+  const key = getAdminKey();
+  if (!key) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}admin_key=${encodeURIComponent(key)}`;
 }

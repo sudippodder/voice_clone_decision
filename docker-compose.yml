@@ -43,7 +43,6 @@ services:
       NEO4J_USER: neo4j
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-this-neo4j-password}
       CORS_ORIGINS: http://localhost:3000
-      NEXT_PUBLIC_ADMIN_API_KEY: ${ADMIN_API_KEY:-change-this-admin-key}
     volumes:
       - backend_uploads:/app/uploads
     depends_on:
@@ -61,7 +60,6 @@ services:
       context: ./frontend
       args:
         NEXT_PUBLIC_API_URL: http://localhost:8000
-        NEXT_PUBLIC_ADMIN_API_KEY: ${ADMIN_API_KEY:-change-this-admin-key}
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:8000
     depends_on:
